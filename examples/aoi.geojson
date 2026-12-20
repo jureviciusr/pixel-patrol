@@ -1,0 +1,13 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {"name": "vilnius-sample"},
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[25.25, 54.67], [25.30, 54.67], [25.30, 54.70], [25.25, 54.70], [25.25, 54.67]]]
+      }
+    }
+  ]
+}
