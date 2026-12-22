@@ -1,57 +1,281 @@
-"""End-to-end: GeoJSON + lookback -> Sentinel-2 via openEO -> segmentation -> change summary."""
+"""One analysis run from start to finish: download, analyse, write the report.
+
+Each analysis has a request type and a ``run_*`` function:
+
+* :class:`BuildupRequest` and :func:`run_buildup`: month-by-month build-up of structures
+  and vehicles (Sentinel-1 change, Sentinel-2 confirmation).
+* :class:`AirfieldRequest` and :func:`run_airfield`: aircraft-sized objects on airfield
+  hard surfaces, optionally compared with a reference period.
+
+Outputs go to ``<output_dir>/<aoi name>/<run name>/``: ``report.html``, ``result.json`` and
+``summary.txt``. Downloads are cached in ``<output_dir>/<aoi name>/raw/``.
+"""
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import asdict
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from datetime import date
+from functools import partial
 from pathlib import Path
+from typing import Any
 
-import numpy as np
-
-from pixel_patrol.analysis.change import compare, dataset_to_array
-from pixel_patrol.analysis.summary import summarize
-from pixel_patrol.config import Settings
-from pixel_patrol.data.aoi import load_aoi
-from pixel_patrol.data.openeo_client import Sentinel2Client
-from pixel_patrol.data.timeline import parse_lookback
-from pixel_patrol.models import get_model
+from pixel_patrol.analysis import airfield, buildup
+from pixel_patrol.analysis.change import CLASSIC, Sensitivity, is_valid_model, load_detector
+from pixel_patrol.data.aoi import AOI
+from pixel_patrol.data.sentinel import SentinelClient
+from pixel_patrol.data.stack import ImageStack
+from pixel_patrol.data.timeline import TimeWindow, month_windows, quarter_windows
+from pixel_patrol.report import airfield as airfield_report
+from pixel_patrol.report import buildup as buildup_report
+from pixel_patrol.settings import Settings
 
 log = logging.getLogger(__name__)
 
+# Sentinel-1A has delivered data since October 2014, Sentinel-2A since July 2015.
+FIRST_DATA_DATE = date(2015, 7, 1)
+# Radar filters need surroundings: download the AOI plus this margin.
+CONTEXT_M = 300.0
+MAX_PARALLEL_DOWNLOADS = 3  # openEO limits concurrent requests per account
 
-def run(geojson: str | Path | dict, lookback: str, settings: Settings | None = None) -> dict:
-    settings = settings or Settings.load()
-    aoi = load_aoi(geojson)
-    window = parse_lookback(lookback)
-    model = get_model(settings.model)
 
-    bands = settings.bands
-    if model.required_bands:
-        missing = set(model.required_bands) - set(bands)
-        if missing:
-            raise ValueError(f"Model needs bands {sorted(missing)} not in settings.bands")
+@dataclass(frozen=True)
+class RunResult:
+    """Where a run wrote its outputs, and its plain-text summary."""
 
-    out_dir = Path(settings.output_dir) / aoi.name
-    raw_dir = out_dir / "raw"
-    log.info("AOI %s (~%.1f km²), window %s..%s", aoi.name, aoi.approx_area_km2, window.start, window.end)
+    summary: str
+    report: Path
+    output_dir: Path
 
-    client = Sentinel2Client(settings.openeo)
-    ds_before, ds_after, (w_before, w_after) = client.fetch_before_after(aoi, window, bands, raw_dir)
 
-    img_before = dataset_to_array(ds_before, bands)
-    img_after = dataset_to_array(ds_after, bands)
-    seg_before = model.segment(img_before, bands)
-    seg_after = model.segment(img_after, bands)
+@dataclass(frozen=True)
+class BuildupRequest:
+    """A month-by-month build-up check.
 
-    report, changed = compare(model, seg_before, seg_after)
-    text = summarize(report, w_before, w_after)
+    Attributes:
+        aoi: Area to analyse.
+        start: Any day of the first month.
+        end: Any day of the last month.
+        baseline: What each month is compared with.
+        scan: Sensitivity: ``"normal"``, ``"high"``, or ``"auto"`` (normal, and high if
+            nothing is found).
+        model: ``"classic"`` or the path of a trained detector checkpoint.
+    """
 
-    np.save(out_dir / "mask_before.npy", seg_before.mask)
-    np.save(out_dir / "mask_after.npy", seg_after.mask)
-    np.save(out_dir / "changed.npy", changed)
-    result = {"aoi": aoi.name, "window": [str(window.start), str(window.end)],
-              "report": asdict(report), "summary": text}
-    (out_dir / "report.json").write_text(json.dumps(result, indent=2, default=str))
-    (out_dir / "summary.txt").write_text(text)
-    return result
+    aoi: AOI
+    start: date
+    end: date
+    baseline: buildup.Baseline = "previous_month"
+    scan: buildup.ScanMode = "auto"
+    model: str = CLASSIC
+
+    def __post_init__(self) -> None:
+        _check_period(self.start, self.end)
+        months = month_windows(self.start, self.end)
+        if self.baseline not in buildup.BASELINES:
+            raise ValueError(f"Unknown baseline {self.baseline!r}")
+        if self.baseline != "previous_year" and len(months) < 2:
+            raise ValueError("Pick at least two months: the first month is the baseline")
+        if buildup.data_start(months, self.baseline) < FIRST_DATA_DATE:
+            raise ValueError(f"Sentinel data starts in {FIRST_DATA_DATE:%B %Y}")
+        if not is_valid_model(self.model):
+            raise ValueError(f"Unknown model and no such checkpoint file: {self.model}")
+
+    @property
+    def months(self) -> list[TimeWindow]:
+        """The study months."""
+        return month_windows(self.start, self.end)
+
+
+@dataclass(frozen=True)
+class AirfieldRequest:
+    """An airfield object check.
+
+    Attributes:
+        aoi: Area to analyse (the airfield).
+        period: Period to monitor.
+        reference: Optional earlier period to compare with.
+        sensitivity: ``"normal"`` or ``"high"`` (``"auto"`` means normal).
+    """
+
+    aoi: AOI
+    period: TimeWindow
+    reference: TimeWindow | None = None
+    sensitivity: buildup.ScanMode = "auto"
+
+    def __post_init__(self) -> None:
+        _check_period(self.period.start, self.period.end)
+        if self.reference is not None:
+            _check_period(self.reference.start, self.reference.end)
+
+
+def _check_period(start: date, end: date) -> None:
+    if start > end:
+        raise ValueError(f"The start ({start}) is after the end ({end})")
+    if start < FIRST_DATA_DATE:
+        raise ValueError(f"Sentinel data starts in {FIRST_DATA_DATE:%B %Y}")
+    if start > date.today():
+        raise ValueError(f"The start ({start}) is in the future")
+
+
+def run(request: BuildupRequest | AirfieldRequest, settings: Settings) -> RunResult:
+    """Run any analysis request."""
+    if isinstance(request, BuildupRequest):
+        return run_buildup(request, settings)
+    return run_airfield(request, settings)
+
+
+# ---------------------------------------------------------------------- build-up
+def run_buildup(request: BuildupRequest, settings: Settings) -> RunResult:
+    """Download, analyse and report a build-up check."""
+    detector = load_detector(request.model)
+    months = request.months
+    aoi = request.aoi
+    out_dir = _run_directory(settings, aoi, _buildup_run_name(request, detector.name))
+
+    # One request per quarter: small enough for openEO, and reusable by later runs.
+    first_day = buildup.data_start(months, request.baseline)
+    quarters = quarter_windows(first_day, months[-1].end)
+    context = aoi.buffered(CONTEXT_M)
+    client = SentinelClient(settings.openeo, _cache_directory(settings, aoi))
+    log.info("Downloading %d quarters of Sentinel-1 and -2 for %s", len(quarters), aoi.name)
+    radar_tasks = [partial(client.fetch_s1, context, quarter) for quarter in quarters]
+    # Optical: keep cloudy scenes and snow; only the clearest view of each month is used.
+    optical_tasks = [
+        partial(client.fetch_s2, context, quarter, max_cloud_cover=100, mask_snow=False)
+        for quarter in quarters
+    ]
+    stacks = _download_all(radar_tasks + optical_tasks)
+    s1 = ImageStack.concat(stacks[: len(quarters)])
+    s2 = ImageStack.concat(stacks[len(quarters) :]).align_to(s1)
+
+    region = aoi.raster_mask(s1.x, s1.y, s1.crs)
+    log.info("The AOI covers %d of %d x %d pixels", region.sum(), *region.shape)
+    result = buildup.analyse_with_fallback(
+        s1, s2, months, detector, request.baseline, region, request.scan
+    )
+
+    inputs = [
+        f"Sentinel-1: {len(s1.dates)} passes {s1.dates[0]}..{s1.dates[-1]}",
+        f"Sentinel-2: {len(s2.dates)} scenes {s2.dates[0]}..{s2.dates[-1]}",
+    ]
+    figures = buildup_report.make_figures(result, s1, s2, aoi.geometry.bounds)
+    subtitle = (
+        f"{months[0].start:%B %Y} – {months[-1].start:%B %Y}, each month vs. "
+        f"{buildup_report.compared_with(result)}"
+        + (" (high-sensitivity rescan)" if result.verdict.low_confidence else "")
+    )
+    report = buildup_report.write_report(
+        out_dir, f"Build-up check: {aoi.name}", subtitle, result, figures, inputs
+    )
+    summary = "\n".join(
+        [result.verdict.headline, *(f" - {line}" for line in result.verdict.lines)]
+    )
+    _write_outputs(out_dir, summary, {"aoi": aoi.name, "inputs": inputs, **result.to_dict()})
+    return RunResult(summary, report, out_dir)
+
+
+def _buildup_run_name(request: BuildupRequest, detector_name: str) -> str:
+    parts = ["buildup", f"{request.start:%Y-%m}", f"{request.end:%Y-%m}"]
+    if request.baseline != "previous_year":
+        parts.append(request.baseline)
+    if request.scan != "auto":
+        parts.append(request.scan)
+    if detector_name != CLASSIC:
+        parts.append(detector_name)
+    return "_".join(parts)
+
+
+# ---------------------------------------------------------------------- airfield
+def run_airfield(request: AirfieldRequest, settings: Settings) -> RunResult:
+    """Download, analyse and report an airfield object check."""
+    aoi, period, reference = request.aoi, request.period, request.reference
+    name = f"airfield_{period.start}_{period.end}"
+    if reference is not None:
+        name += f"_vs_{reference.start}_{reference.end}"
+    out_dir = _run_directory(settings, aoi, name)
+
+    client = SentinelClient(settings.openeo, _cache_directory(settings, aoi))
+    windows = [period] if reference is None else [period, reference]
+    tasks: list[DownloadTask] = []
+    for window in windows:
+        tasks += [partial(client.fetch_s2, aoi, window), partial(client.fetch_s1, aoi, window)]
+    stacks = _download_all(tasks)
+    now_s2 = stacks[0].drop_empty()
+    now_s1 = stacks[1].align_to(now_s2)
+
+    sensitivity: Sensitivity = "high" if request.sensitivity == "high" else "normal"
+    params = airfield.AirfieldParams.for_sensitivity(sensitivity)
+    now = airfield.detect_objects(now_s2, now_s1, params)
+    month_count = max(1, round(period.days / 30))
+    activity = airfield.activity_by_window(
+        now, period.end, [m for m in (1, 2, 3, 6, 12) if m <= month_count]
+    )
+
+    earlier = comparison = None
+    reference_s2 = None
+    if reference is not None:
+        reference_s2 = stacks[2].drop_empty().align_to(now_s2)
+        reference_s1 = stacks[3].align_to(now_s2)
+        earlier = airfield.detect_objects(reference_s2, reference_s1, params)
+        comparison = airfield.compare_periods(earlier, now)
+    summary = airfield.summary_text(now, period, activity, comparison, reference)
+
+    title = f"{aoi.name}: objects on hard surfaces {period}"
+    labels = (str(reference), str(period)) if reference is not None else ("", str(period))
+    figures = airfield_report.make_figures(
+        title, now, now_s2, now_s1, earlier, reference_s2, labels
+    )
+    inputs = [
+        f"Sentinel-2 {period}: {len(now_s2.dates)} dates",
+        f"Sentinel-1 {period}: {len(now_s1.dates)} passes",
+    ]
+    subtitle = str(period) + (f"  (reference {reference})" if reference else "")
+    report = airfield_report.write_report(
+        out_dir, f"pixel-patrol: {aoi.name}", subtitle, summary, now, activity, figures, inputs
+    )
+    data = {
+        "aoi": aoi.name,
+        "period": str(period),
+        "reference": str(reference) if reference else None,
+        "sensitivity": sensitivity,
+        "activity": [asdict(window) for window in activity],
+        "detections": now.to_dict(),
+        "reference_detections": earlier.to_dict() if earlier else None,
+        "comparison": asdict(comparison) if comparison else None,
+    }
+    _write_outputs(out_dir, summary, data)
+    return RunResult(summary, report, out_dir)
+
+
+# ---------------------------------------------------------------------- helpers
+DownloadTask = Callable[[], ImageStack]
+
+
+def _download_all(tasks: Sequence[DownloadTask]) -> list[ImageStack]:
+    """Run downloads in parallel; results are in task order.
+
+    Cached files need no login. Otherwise the first download logs in, and the others wait
+    for it (``SentinelClient.connection`` is thread-safe).
+    """
+    with ThreadPoolExecutor(MAX_PARALLEL_DOWNLOADS) as pool:
+        futures = [pool.submit(task) for task in tasks]
+        return [future.result() for future in futures]
+
+
+def _cache_directory(settings: Settings, aoi: AOI) -> Path:
+    return Path(settings.output_dir) / aoi.name / "raw"
+
+
+def _run_directory(settings: Settings, aoi: AOI, run_name: str) -> Path:
+    path = Path(settings.output_dir) / aoi.name / run_name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _write_outputs(out_dir: Path, summary: str, data: dict[str, Any]) -> None:
+    (out_dir / "summary.txt").write_text(summary + "\n")
+    (out_dir / "result.json").write_text(json.dumps(data, indent=2, default=str))

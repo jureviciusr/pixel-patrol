@@ -10,3 +10,6 @@ outputs/
 .env
 .pytest_cache/
 .ruff_cache/
+weights/
+test-results/
+.mypy_cache/

@@ -1,0 +1,160 @@
+/* Dark theme. Colours match the HTML reports (report.py: BG, CARD, FG, MUTED, LINE). */
+:root {
+  color-scheme: dark;
+  --bg: #0f1115;
+  --card: #181b22;
+  --card-2: #1f232c;
+  --fg: #e6e6e6;
+  --muted: #9aa0a6;
+  --line: #2e333d;
+  --accent: #8ab4f8;
+  --accent-strong: #4c8df6;
+  --ok: #34c759;
+  --warn: #ffcc00;
+  --err: #ff453a;
+  --radius: 8px;
+  --sidebar: 420px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+button, input, select { font: inherit; color: inherit; }
+a { color: var(--accent); }
+[hidden] { display: none !important; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+/* ---------------------------------------------------------------- layout */
+.topbar {
+  height: 48px; display: flex; align-items: center; gap: 16px; padding: 0 16px;
+  background: var(--card); border-bottom: 1px solid var(--line);
+}
+.brand { font-weight: 700; font-size: 17px; letter-spacing: .3px; }
+.brand span { color: var(--accent); margin-left: 2px; }
+.badge { padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600;
+  background: var(--warn); color: #000; text-transform: uppercase; }
+.goto { flex: 1; max-width: 360px; margin-left: auto; }
+.goto input { width: 100%; }
+.version { color: var(--muted); font-size: 12px; }
+
+.layout { display: flex; height: calc(100% - 48px); }
+#map { flex: 1; min-width: 0; background: #0b0d10; }
+.sidebar {
+  width: var(--sidebar); display: flex; flex-direction: column;
+  border-left: 1px solid var(--line); background: var(--bg);
+}
+.panel { overflow-y: auto; padding: 12px; flex: 1; }
+@media (max-width: 800px) {
+  .layout { flex-direction: column; }
+  #map { flex: none; height: 45vh; }
+  .sidebar { width: 100%; border-left: 0; border-top: 1px solid var(--line); flex: 1; min-height: 0; }
+}
+
+/* ---------------------------------------------------------------- tabs */
+.tabs { display: flex; border-bottom: 1px solid var(--line); background: var(--card); }
+.tab { flex: 1; padding: 10px; border: 0; background: none; cursor: pointer; color: var(--muted);
+  border-bottom: 2px solid transparent; }
+.tab.active { color: var(--fg); border-bottom-color: var(--accent); }
+.tab:hover { color: var(--fg); }
+.count:not(:empty) { background: var(--card-2); border-radius: 99px; padding: 0 6px; font-size: 11px; }
+
+/* ---------------------------------------------------------------- cards + controls */
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 12px; margin-bottom: 12px; }
+.card h2 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+.step { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%;
+  background: var(--card-2); border: 1px solid var(--line); font-size: 11px; color: var(--accent); }
+
+input, select {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+  min-width: 0;
+}
+input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 1px; }
+input[type="date"], input[type="month"] { color-scheme: dark; }
+input[aria-invalid="true"] { border-color: var(--err); }
+.field { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 0; font-size: 12px; color: var(--muted); }
+.field input, .field select { color: var(--fg); font-size: 14px; }
+.check { display: flex; gap: 6px; align-items: center; margin-top: 10px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+.btn { display: inline-flex; align-items: center; gap: 4px; padding: 6px 10px; cursor: pointer;
+  background: var(--card-2); border: 1px solid var(--line); border-radius: 6px; }
+.btn:hover:not(:disabled) { border-color: var(--accent); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.active { border-color: var(--accent); color: var(--accent); }
+.btn.ghost { background: transparent; }
+.btn.small { font-size: 12px; padding: 4px 8px; margin-top: 8px; }
+.btn.primary { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; font-weight: 600; }
+.btn.wide { width: 100%; justify-content: center; padding: 9px; }
+.btn.danger { color: var(--err); }
+.btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.segmented { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.segmented button { padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card-2);
+  cursor: pointer; text-align: left; }
+.segmented button[aria-checked="true"] { border-color: var(--accent); color: var(--accent); background: #1d2533; }
+
+.presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.chip { padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line); background: transparent;
+  cursor: pointer; font-size: 12px; color: var(--muted); }
+.chip:hover { color: var(--fg); border-color: var(--accent); }
+
+.mode-form { display: none; }
+.mode-form.active { display: block; }
+.ref-opt { display: none; }
+.ref-opt.active { display: block; }
+.ref-opt.grid2.active { display: grid; }
+
+.period-row { display: grid; grid-template-columns: 90px 1fr auto; gap: 6px; align-items: center; margin-top: 8px; }
+.period-row .inputs { display: flex; gap: 6px; }
+.period-row .inputs input { flex: 1; width: 100%; }
+.icon-btn { border: 0; background: none; cursor: pointer; color: var(--muted); font-size: 16px; padding: 2px 6px; }
+.icon-btn:hover { color: var(--err); }
+
+.plan { margin: 0 0 10px; padding-left: 18px; color: var(--muted); }
+.plan:empty { display: none; }
+.plan li { margin: 2px 0; }
+.error { background: #2a1416; border: 1px solid #5c2328; color: #ffb4ab; border-radius: 6px;
+  padding: 8px; margin-bottom: 10px; font-size: 13px; white-space: pre-line; }
+
+/* ---------------------------------------------------------------- runs + reports */
+.job-list, .report-list { list-style: none; margin: 0; padding: 0; }
+.job-list li, .report-list li {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 10px; margin-bottom: 8px; cursor: pointer; display: grid; gap: 2px;
+}
+.job-list li:hover, .job-list li.selected { border-color: var(--accent); }
+.job-title { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+.status { font-size: 11px; font-weight: 600; text-transform: uppercase; padding: 1px 6px; border-radius: 4px;
+  background: var(--card-2); color: var(--muted); }
+.status.running { color: var(--accent); }
+.status.running::before { content: "● "; animation: pulse 1s infinite; }
+.status.succeeded { color: var(--ok); }
+.status.failed, .status.interrupted { color: var(--err); }
+.status.cancelled { color: var(--muted); text-decoration: line-through; }
+@keyframes pulse { 50% { opacity: .2; } }
+pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+  overflow: auto; max-height: 280px; font-size: 12px; white-space: pre-wrap; }
+details summary { cursor: pointer; color: var(--muted); margin: 8px 0 4px; }
+
+/* ---------------------------------------------------------------- toast */
+.toast { position: fixed; bottom: 16px; left: 16px; z-index: 2000; background: var(--card-2);
+  border: 1px solid var(--line); padding: 10px 14px; border-radius: var(--radius); max-width: 420px; }
+.toast.error { border-color: var(--err); }
+
+/* ---------------------------------------------------------------- leaflet dark tweaks */
+.leaflet-container { background: #0b0d10; font: inherit; }
+.leaflet-bar a, .leaflet-control-layers, .leaflet-draw-toolbar a {
+  background-color: var(--card); color: var(--fg); border-color: var(--line) !important; }
+.leaflet-bar a:hover { background-color: var(--card-2); }
+.leaflet-control-layers-expanded { color: var(--fg); }
+.leaflet-control-attribution { background: rgba(15, 17, 21, .75) !important; color: var(--muted); }
+.leaflet-control-attribution a { color: var(--muted); }
+.leaflet-draw-tooltip { background: var(--card); border-color: var(--line); color: var(--fg); }
+.leaflet-draw-tooltip::before { border-right-color: var(--card); }
+.leaflet-draw-actions a { background: var(--card-2); color: var(--fg); border-color: var(--line); }
+.leaflet-control-layers-toggle { filter: invert(1) hue-rotate(180deg); }
+.error-text { color: var(--err) !important; }
+/* OSM tiles turned into a dark map */
+.tiles-inverted { filter: invert(1) hue-rotate(180deg) brightness(.95) contrast(.9) saturate(.6); }
