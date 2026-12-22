@@ -1,0 +1,19 @@
+openeo:
+  backend_url: openeo.dataspace.copernicus.eu
+  collection: SENTINEL2_L2A
+  max_cloud_cover: 30
+  mode: sync
+
+model:
+  name: tessera
+  weights: weights/student_medium.pt   # null = auto-download from Hugging Face
+  device: cpu
+  params:
+    variant: medium        # nano | small | medium | large
+    n_clusters: 8          # unsupervised segments until a trained head exists
+    threads: 8
+    batch_pixels: 4096
+    # change_threshold: 0.15
+
+comparison: auto           # tessera -> year_over_year
+output_dir: outputs

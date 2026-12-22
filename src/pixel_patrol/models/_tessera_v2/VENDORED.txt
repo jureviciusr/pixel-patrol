@@ -1,0 +1,1 @@
+Vendored from https://github.com/ucam-eo/tessera tessera_infer_v2/student @ a710e8a (MIT). Do not edit; update by re-copying.

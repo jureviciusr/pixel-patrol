@@ -52,3 +52,37 @@ def test_baseline_change():
     report, _ = compare(m, m.segment(veg, bands), m.segment(after, bands))
     assert report.changed_fraction == pytest.approx(0.5)
     assert "vegetation->built_up" in report.transitions_ha
+
+
+def test_previous_year():
+    tw = parse_lookback("last month", end=END).previous_year()
+    assert (tw.start, tw.end) == (date(2024, 5, 30), date(2024, 6, 30))
+
+
+def test_credentials_file(tmp_path):
+    from pixel_patrol.config import OpenEOConfig
+
+    f = tmp_path / "openeo.cred"
+    f.write_text("client id: sh-abc\nclient secret: s3cr3t\n")
+    cfg = OpenEOConfig()
+    cfg.apply_credentials_file(f)
+    assert (cfg.client_id, cfg.client_secret) == ("sh-abc", "s3cr3t")
+
+
+def test_image_stack_subset_and_composite():
+    import xarray as xr
+
+    from pixel_patrol.data.stack import ImageStack
+    from pixel_patrol.data.timeline import TimeWindow
+
+    t = np.array(["2025-01-05", "2025-03-01", "2025-06-01"], dtype="datetime64[ns]")
+    arr = np.ones((3, 4, 5), np.float32) * np.array([100, 200, 300])[:, None, None]
+    arr[1, 0, 0] = np.nan
+    ds = xr.Dataset({b: (("t", "y", "x"), arr) for b in ["B02", "B03"]},
+                    coords={"t": t, "y": np.arange(4) * -10.0, "x": np.arange(5) * 10.0})
+    s = ImageStack.from_dataset(ds, ["B02", "B03"])
+    assert s.data.shape == (3, 4, 5, 2) and s.pixel_area_ha == pytest.approx(0.01)
+    assert not s.valid[1, 0, 0]
+    sub = s.subset(TimeWindow(date(2025, 1, 1), date(2025, 3, 31)))
+    assert len(sub.dates) == 2
+    assert sub.composite()[0, 0, 0] == 100 and sub.composite()[0, 1, 1] == 150

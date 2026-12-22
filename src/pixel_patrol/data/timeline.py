@@ -30,6 +30,16 @@ class TimeWindow:
         """openEO temporal_extent; end is exclusive so we add one day."""
         return [self.start.isoformat(), (self.end + timedelta(days=1)).isoformat()]
 
+    def shift(self, delta: relativedelta) -> TimeWindow:
+        return TimeWindow(self.start - delta, self.end - delta)
+
+    def previous_year(self) -> TimeWindow:
+        """Same calendar window one year earlier (seasonally aligned baseline)."""
+        return self.shift(relativedelta(years=1))
+
+    def contains(self, d: date) -> bool:
+        return self.start <= d <= self.end
+
     def split(self, fraction: float = 0.25) -> tuple[TimeWindow, TimeWindow]:
         """Split into a 'before' window (first part) and an 'after' window (last part).
 
@@ -61,7 +71,4 @@ def parse_lookback(spec: str, end: date | None = None) -> TimeWindow:
         )
     if tw.start >= tw.end:
         raise ValueError("Start must be before end")
-    if (tw.end - tw.start).days < 10:
-        # S2 revisit is ~5 days; warn-worthy but allowed.
-        pass
     return tw

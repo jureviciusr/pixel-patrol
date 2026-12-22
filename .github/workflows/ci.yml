@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4  # frontend JS unit tests (node --test)
+        with:
+          node-version: "22"
+
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev,ml,web,e2e]"
+          python -m playwright install --with-deps chromium
+
+      - name: Lint (web UI)
+        run: ruff check src/pixel_patrol/web src/pixel_patrol/cli.py tests/web
+
+      - name: Unit + API tests
+        run: pytest -q
+
+      - name: Browser end-to-end tests (fake runner, no openEO)
+        run: pytest -m e2e -q --tracing retain-on-failure --screenshot only-on-failure --output test-results
+
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: test-results/

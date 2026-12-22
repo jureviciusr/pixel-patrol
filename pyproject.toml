@@ -19,11 +19,22 @@ dependencies = [
     "typer>=0.12",
     "rich>=13.0",
     "python-dateutil>=2.8",
+    "pyproj>=3.5",
+    "scipy>=1.10",
 ]
 
 [project.optional-dependencies]
-ml = ["torch>=2.1", "scikit-image>=0.22"]
-dev = ["pytest>=8", "ruff>=0.4"]
+ml = [
+    "torch>=2.4",          # CPU wheel: pip install torch --index-url https://download.pytorch.org/whl/cpu
+    "huggingface_hub>=0.20",
+    "scikit-learn>=1.3",
+    "scikit-image>=0.22",
+    "matplotlib>=3.7",
+]
+web = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
+dev = ["pytest>=8", "ruff>=0.4", "httpx>=0.27"]
+# Browser end-to-end tests (after install: python -m playwright install chromium)
+e2e = ["pytest-playwright>=0.5"]
 
 [project.scripts]
 pixel-patrol = "pixel_patrol.cli:app"
@@ -31,9 +42,16 @@ pixel-patrol = "pixel_patrol.cli:app"
 [tool.hatch.build.targets.wheel]
 packages = ["src/pixel_patrol"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["e2e: browser end-to-end tests (need the e2e extra + playwright browsers)"]
+# Browser tests are opt-in: pytest -m e2e
+addopts = "-m 'not e2e'"
+
 [tool.ruff]
 line-length = 100
 
 [tool.ruff.lint.per-file-ignores]
 "src/pixel_patrol/cli.py" = ["B008"]
 "src/pixel_patrol/models/*" = ["RUF012"]
+"src/pixel_patrol/models/_tessera_v2/*" = ["ALL"]

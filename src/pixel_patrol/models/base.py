@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from pixel_patrol.data.stack import ImageStack
 
 # Default land-cover classes; override in your model if you train with a different scheme.
 DEFAULT_CLASSES = ["unknown", "water", "vegetation", "bare_soil", "built_up", "cloud"]
@@ -31,10 +35,25 @@ class SegmentationResult:
 class ChangeModel(ABC):
     classes: list[str] = DEFAULT_CLASSES
     required_bands: list[str] | None = None  # None = accepts whatever is passed
+    # How to choose the reference period when Settings.comparison == "auto".
+    preferred_comparison: str = "split"
+    # Minimum change_map score for a pixel to count as changed.
+    change_threshold: float = 0.3
 
     @abstractmethod
     def segment(self, image: np.ndarray, bands: list[str]) -> SegmentationResult:
         """image: (C, H, W) float32 reflectance, NaN where masked."""
+
+    def segment_pair(
+        self, before: ImageStack, after: ImageStack
+    ) -> tuple[SegmentationResult, SegmentationResult]:
+        """Segment both periods. Default: median composite of each -> segment().
+
+        Time-series models (Tessera) override this to use the full stacks and to
+        share state between periods (e.g. one clustering fitted on both).
+        """
+        return (self.segment(before.composite(), before.bands),
+                self.segment(after.composite(), after.bands))
 
     def change_map(
         self, before: SegmentationResult, after: SegmentationResult

@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>pixel-patrol</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="/static/vendor/leaflet-draw/leaflet.draw.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">pixel<span>patrol</span></div>
+  <span class="badge" id="runner-badge" data-testid="runner-badge" hidden></span>
+  <form class="goto" id="goto-form" data-testid="goto-form">
+    <input id="goto-input" data-testid="goto-input" placeholder="Go to lat, lon (e.g. 54.68, 25.27)"
+           autocomplete="off" aria-label="Go to coordinates">
+  </form>
+  <span class="auth muted small" id="auth" data-testid="auth" hidden></span>
+  <span class="version" id="version" data-testid="version"></span>
+</header>
+
+<main class="layout">
+  <div id="map" data-testid="map" aria-label="Map"></div>
+
+  <aside class="sidebar">
+    <nav class="tabs" role="tablist">
+      <button role="tab" class="tab active" data-tab="new" data-testid="tab-new" aria-selected="true">New analysis</button>
+      <button role="tab" class="tab" data-tab="runs" data-testid="tab-runs" aria-selected="false">
+        Runs <span class="count" id="runs-count" data-testid="runs-count"></span></button>
+      <button role="tab" class="tab" data-tab="reports" data-testid="tab-reports" aria-selected="false">Reports</button>
+    </nav>
+
+    <!-- ============================================================ new analysis -->
+    <section class="panel" id="panel-new" data-testid="panel-new">
+      <div class="card">
+        <h2><span class="step">1</span> Area</h2>
+        <div class="btn-row">
+          <button type="button" class="btn" id="draw-rect" data-testid="draw-rectangle">▭ Rectangle</button>
+          <button type="button" class="btn" id="draw-poly" data-testid="draw-polygon">⬠ Polygon</button>
+          <label class="btn" data-testid="upload-label">⇪ GeoJSON
+            <input type="file" id="upload" data-testid="upload-geojson" accept=".geojson,.json,application/geo+json" hidden>
+          </label>
+          <button type="button" class="btn ghost" id="clear-aoi" data-testid="clear-aoi">✕ Clear</button>
+        </div>
+        <p class="muted small" id="aoi-info" data-testid="aoi-info">Draw a rectangle or polygon on the map.</p>
+        <label class="field"><span>Name <span class="muted">(optional)</span></span>
+          <input id="aoi-name" data-testid="aoi-name" maxlength="60" placeholder="e.g. airbase-north">
+        </label>
+      </div>
+
+      <div class="card">
+        <h2><span class="step">2</span> Analysis</h2>
+        <div class="segmented" id="modes" data-testid="modes" role="radiogroup"></div>
+        <p class="muted small" id="mode-help" data-testid="mode-help"></p>
+      </div>
+
+      <div class="card">
+        <h2><span class="step">3</span> Dates</h2>
+
+        <div class="mode-form" data-mode="buildup" data-testid="form-buildup">
+          <div class="presets" data-testid="presets-buildup">
+            <button type="button" class="chip" data-months="6">Last 6 months</button>
+            <button type="button" class="chip" data-months="12">Last 12 months</button>
+            <button type="button" class="chip" data-months="24">Last 24 months</button>
+          </div>
+          <div class="grid2">
+            <label class="field">From month<input type="month" id="bu-from" data-testid="buildup-from" placeholder="YYYY-MM"></label>
+            <label class="field">To month<input type="month" id="bu-to" data-testid="buildup-to" placeholder="YYYY-MM"></label>
+          </div>
+          <label class="field">Compare each month with
+            <select id="bu-baseline" data-testid="buildup-baseline">
+              <option value="previous_month">The previous month (month after month)</option>
+              <option value="first_month">The first month (cumulative change)</option>
+              <option value="previous_year">The same month a year earlier (seasonal)</option>
+            </select>
+          </label>
+          <label class="check"><input type="checkbox" id="bu-fallback" data-testid="buildup-fallback" checked>
+            If nothing is found, rescan with high sensitivity</label>
+        </div>
+
+        <div class="mode-form" data-mode="patrol" data-testid="form-patrol">
+          <div class="presets" data-testid="presets-patrol">
+            <button type="button" class="chip" data-months="1">Last month</button>
+            <button type="button" class="chip" data-months="3">Last 3 months</button>
+            <button type="button" class="chip" data-months="6">Last 6 months</button>
+            <button type="button" class="chip" data-months="12">Last year</button>
+          </div>
+          <div class="grid2">
+            <label class="field">Start<input type="date" id="pa-start" data-testid="patrol-start"></label>
+            <label class="field">End<input type="date" id="pa-end" data-testid="patrol-end"></label>
+          </div>
+          <label class="field">Compare with
+            <select id="pa-ref-kind" data-testid="patrol-ref-kind">
+              <option value="none">Nothing (current period only)</option>
+              <option value="years_ago" selected>Same period, N years earlier</option>
+              <option value="year">Same period in a given year</option>
+              <option value="range">Custom date range</option>
+            </select>
+          </label>
+          <div class="ref-opt" data-ref="years_ago">
+            <label class="field">Years earlier<input type="number" id="pa-ref-years" data-testid="patrol-ref-years" min="1" max="10" value="1"></label>
+          </div>
+          <div class="ref-opt" data-ref="year">
+            <label class="field">Year<input type="number" id="pa-ref-year" data-testid="patrol-ref-year" min="2015" step="1"></label>
+          </div>
+          <div class="ref-opt grid2" data-ref="range">
+            <label class="field">Ref. start<input type="date" id="pa-ref-start" data-testid="patrol-ref-start"></label>
+            <label class="field">Ref. end<input type="date" id="pa-ref-end" data-testid="patrol-ref-end"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="pa-s1" data-testid="patrol-use-s1" checked> Use Sentinel-1 radar</label>
+        </div>
+
+        <div class="mode-form" data-mode="compare" data-testid="form-compare">
+          <div class="presets" data-testid="presets-compare">
+            <button type="button" class="chip" data-preset="same-month-3y">This month, last 3 years</button>
+            <button type="button" class="chip" data-preset="years-3">Last 3 full years</button>
+          </div>
+          <div id="periods" data-testid="periods"></div>
+          <button type="button" class="btn ghost small" id="add-period" data-testid="add-period">+ Add period</button>
+        </div>
+
+        <div class="mode-form" data-mode="analyze" data-testid="form-analyze">
+          <div class="presets" data-testid="presets-analyze">
+            <button type="button" class="chip" data-months="1">Last month</button>
+            <button type="button" class="chip" data-months="3">Last 3 months</button>
+            <button type="button" class="chip" data-months="12">Last year</button>
+          </div>
+          <div class="grid2">
+            <label class="field">Start<input type="date" id="an-start" data-testid="analyze-start"></label>
+            <label class="field">End<input type="date" id="an-end" data-testid="analyze-end"></label>
+          </div>
+          <div class="grid2">
+            <label class="field">Comparison
+              <select id="an-comparison" data-testid="analyze-comparison">
+                <option value="auto">Auto</option>
+                <option value="split">Start vs end of window</option>
+                <option value="year_over_year">Year over year</option>
+              </select>
+            </label>
+            <label class="field">Model
+              <select id="an-model" data-testid="analyze-model">
+                <option value="baseline">Baseline (indices)</option>
+                <option value="tessera">TESSERA (slow)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2><span class="step">4</span> Run</h2>
+        <ul class="plan" id="plan" data-testid="plan"></ul>
+        <div class="error" id="plan-error" data-testid="plan-error" role="alert" hidden></div>
+        <button type="button" class="btn primary wide" id="run" data-testid="run" disabled>Run analysis</button>
+      </div>
+    </section>
+
+    <!-- ============================================================ runs -->
+    <section class="panel" id="panel-runs" data-testid="panel-runs" hidden>
+      <p class="muted small" id="runs-empty" data-testid="runs-empty">No runs yet.</p>
+      <ul class="job-list" id="job-list" data-testid="job-list"></ul>
+      <div class="card" id="job-detail" data-testid="job-detail" hidden></div>
+    </section>
+
+    <!-- ============================================================ reports -->
+    <section class="panel" id="panel-reports" data-testid="panel-reports" hidden>
+      <p class="muted small">All reports in the output directory, including CLI runs.</p>
+      <ul class="report-list" id="report-list" data-testid="report-list"></ul>
+    </section>
+  </aside>
+</main>
+
+<div class="toast" id="toast" data-testid="toast" role="status" hidden></div>
+
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<script src="/static/vendor/leaflet-draw/leaflet.draw.js"></script>
+<script type="module" src="/static/js/main.js"></script>
+</body>
+</html>
