@@ -6,8 +6,8 @@ without help from tools. CI enforces the rules below; run the same checks locall
 ```bash
 pip install -e ".[dev,ml,web]"
 pre-commit install        # runs the checks before every commit
-ruff check src tests      # style, naming, imports, docstrings, annotations
-ruff format src tests     # layout
+ruff check .              # style, naming, imports, docstrings, annotations
+ruff format .             # layout
 mypy                      # types
 pytest                    # tests (pytest -m e2e for the browser tests)
 ```

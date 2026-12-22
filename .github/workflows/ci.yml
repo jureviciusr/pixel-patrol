@@ -18,9 +18,9 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[dev,ml,web]"
       - name: Style and docstrings (ruff, PEP 8 / PEP 257)
-        run: ruff check src tests
+        run: ruff check .
       - name: Formatting (ruff format)
-        run: ruff format --check src tests
+        run: ruff format --check .
       - name: Types (mypy, PEP 484)
         run: mypy
 

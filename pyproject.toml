@@ -49,6 +49,7 @@ addopts = "-m 'not e2e'"
 line-length = 99  # PEP 8 allows up to 99 when a team agrees on it
 target-version = "py310"
 src = ["src", "tests"]
+extend-exclude = ["outputs", "weights"]
 
 [tool.ruff.lint]
 select = [
@@ -88,7 +89,7 @@ docstring-code-format = true
 # ---------------------------------------------------------------- types (PEP 484)
 [tool.mypy]
 python_version = "3.10"
-files = ["src"]
+files = ["src", "docs/examples"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true

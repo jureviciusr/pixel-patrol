@@ -15,8 +15,48 @@ analyzes it month by month, and writes an HTML report with maps, charts, and a v
 pixel-patrol examples/aoi.geojson --start 2024-01 --end 2024-06
 ```
 
+## Example: Yelnya, winter 2021–2022
+
+This example shows what pixel-patrol found in a 3 x 3 km area south of Yelnya, in the
+Smolensk region of Russia. The analysis compares every month from January 2021 to
+February 2022 with the same month a year earlier (`--baseline previous_year`). Its verdict:
+
+> **BUILD-UP DETECTED:** November 2021 – February 2022, peak 16.8 ha of new
+> metal/structure-like radar returns in January 2022.
+
+The following figure shows the area in January 2021 and January 2022. The top row shows
+Sentinel-1 radar images, where metal objects look bright. The bottom row shows Sentinel-2
+optical images of the same area. The red outlines are the zones where pixel-patrol detected
+significantly more radar return in January 2022.
+
+![Radar and optical images of the Yelnya area in January 2021 and January 2022. In 2022, new
+bright areas appear in the radar image, and rows of dark objects appear on the snow in the
+optical image, at the outlined zones.](docs/images/yelna_overview.jpg)
+
+The following figure shows close-ups of three zones. In each row, the radar images show new
+strong reflectors in 2022. The optical images show rows of objects on the snow in the same
+places, which were empty a year earlier. Optical images confirmed 7 of the 8 zones that had a
+clear image while active.
+
+![Close-ups of zones 1, 3, and 4. For each zone: radar in January 2021 and January 2022, and
+optical images from 17 January 2021 and 12 January 2022, with the zone outlined in
+red.](docs/images/yelna_zones.jpg)
+
+The following chart shows the new radar-bright area of each month, compared with the same
+month a year earlier. A normal month adds about 1.7 ha. From October 2021, the new area grows
+to 16.8 ha in January 2022.
+
+![Bar chart of new and removed radar-bright area per month, from January 2021 to February
+2022. New area stays below 3.1 ha until September 2021, then rises to 3.7, 7.8, 10.6, and
+16.8 ha by January 2022.](docs/images/yelna_chart.png)
+
+pixel-patrol shows *where* new metal objects or structures appeared and *when*. At 10 m per
+pixel, it can't identify or count individual vehicles. To recreate these figures from cached
+downloads, run `python docs/examples/yelna_figures.py`.
+
 ## Contents
 
+- [Example: Yelnya, winter 2021–2022](#example-yelnya-winter-20212022)
 - [Quickstart](#quickstart)
 - [Common options](#common-options)
 - [Use the web interface](#use-the-web-interface)
@@ -546,7 +586,7 @@ checkpoint, and call it from `load_detector` in `analysis/change.py`.
 | `src/pixel_patrol/report/` | Figures, the location map, and the HTML reports. |
 | `src/pixel_patrol/web/` | The web interface and its API (`pixel-patrol-web`). |
 | `tests/` | Tests on synthetic data, including complete runs with a simulated download. |
-| `docs/` | Design notes. |
+| `docs/` | Design notes, the README images, and the script that makes them (`docs/examples/`). |
 
 ### Environment variables
 
@@ -564,7 +604,7 @@ To set up a development environment and check your changes, run the following co
 ```bash
 pip install -e ".[dev,ml,web]"
 pre-commit install                                              # checks before every commit
-ruff check src tests && ruff format --check src tests && mypy   # style, docstrings, types
+ruff check . && ruff format --check . && mypy               # style, docstrings, types
 pytest                                                          # tests
 ```
 
