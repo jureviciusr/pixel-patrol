@@ -1,522 +1,732 @@
-"""Month-by-month build-up analysis: SAR finds new metal/structures, EO confirms.
+"""Month-by-month build-up analysis: radar finds new structures, optical images confirm.
 
-For every study month M, compared with a baseline (``BASELINES``):
-  * previous_month (default): M vs. M-1, i.e. month after month from the start month;
-  * first_month: M vs. the start month (cumulative change since the start);
-  * previous_year: M vs. the same month a year earlier (seasonally matched: snow, crops, soil).
-  * SAR: per-pixel median VV/VH of M vs. the baseline month, global shift and field-scale
-    (~300 m) patterns removed.
-    Compact areas with > 4 dB increase that are larger than the month's noise floor
-    (odd-vs-even pass split) are "new radar-bright areas" (metal, vehicles, structures).
-  * Zones: all significant areas from all months are merged into fixed, numbered zones,
-    so the same place can be followed through time (appear -> peak -> leave).
-  * EO: in the clearest Sentinel-2 scene of M (and of the months before the zone appeared), does the
-    zone's surface change more than its surroundings? (normalised by a ring around the zone, so
-    snow / season differences cancel). Gives "confirmed", "no visible change" or "no clear image".
+For every study month the Sentinel-1 passes are compared with a baseline period (see
+:data:`BASELINES`) by a change detector (:mod:`pixel_patrol.analysis.change`):
+
+1. **Significant change.** Pixels above the detector threshold are grouped into clusters.
+   A cluster only counts if it is larger than the month's *noise floor*: the largest
+   "change" the same detector finds between two interleaved halves of the month's own
+   passes, where nothing real changed.
+2. **Zones.** Significant areas from all months are merged into fixed, numbered zones, so
+   one place can be followed through time (appears, peaks, leaves).
+3. **Optical check.** For each month a zone is active, the clearest Sentinel-2 scene is
+   compared with the scenes before the zone became active (:mod:`.optical`).
+4. **Verdict.** A build-up is a sustained, one-sided increase well above the normal
+   month-to-month background (:mod:`.verdict`).
+
+With ``scan="auto"`` an area where nothing is found is scanned again at high sensitivity
+(:func:`analyse_with_fallback`).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import date
+import logging
+from dataclasses import asdict, dataclass, field, replace
+from datetime import date, timedelta
+from typing import Any, Literal
 
 import numpy as np
 from dateutil.relativedelta import relativedelta
 from scipy import ndimage
 
-from pixel_patrol.analysis import site
+from pixel_patrol.analysis import radar
+from pixel_patrol.analysis.change import (
+    ChangeDetector,
+    ChangeMap,
+    Sensitivity,
+    noise_change,
+    noise_floor_ha,
+)
+from pixel_patrol.analysis.optical import OpticalCheck, OpticalParams, OpticalStatus, check_zone
+from pixel_patrol.analysis.verdict import Verdict, decide_verdict
 from pixel_patrol.data.stack import ImageStack
 from pixel_patrol.data.timeline import TimeWindow
 
-EO_BANDS = ("B02", "B03", "B04", "B08", "B11")
+log = logging.getLogger(__name__)
 
+Baseline = Literal["previous_month", "first_month", "previous_year"]
+ScanMode = Literal["auto", "normal", "high"]
+ZoneKind = Literal["more", "less"]
 
-@dataclass
-class BuildupParams:
-    site: site.SiteParams = field(default_factory=site.SiteParams)
-    zone_min_ha: float = 0.5
-    active_share: float = 0.25      # zone active in a month if >= 25% of it is significant ...
-    active_db: float = 3.0          # ... or its mean VH increase is >= 3 dB
-    eo_min_clear: float = 0.6
-    eo_score: float = 1.3           # zone texture (vs. ring) now / before activity to call "confirmed"
-    ring_px: tuple[int, int] = (2, 12)
-    buildup_min_ha: float = 2.0     # verdict: peak new area at least this ...
-    buildup_min_months: int = 2     # ... in at least this many consecutive months
-    background_factor: float = 2.5  # ... and >= 2.5x the typical month (normal background change)
-    buildup_min_share: float = 0.1  # small AOIs: buildup_min_ha is capped at this share of the area
-    # Noise floor: None = chance clusters over the whole downloaded grid (conservative);
-    # N metres = only within the AOI grown by N m (the chance of a large random cluster
-    # grows with the area searched, so this is the fair test for a small AOI).
-    noise_margin_m: float | None = None
-
-
-def sensitive_params() -> BuildupParams:
-    """Fallback scan when the normal one finds nothing: weaker (3 dB) and smaller (0.1 ha)
-    changes, noise judged locally. Finds small structures / slow change; more false alarms."""
-    return BuildupParams(site=site.SiteParams(change_db=3.0, min_significant_ha=0.1),
-                         zone_min_ha=0.1, active_db=2.0, buildup_min_ha=0.3, noise_margin_m=100.0)
-
-
-# baseline id -> (wording used in reports, "compared with ...")
-BASELINES = {
+# What each study month is compared with, as worded in reports.
+BASELINES: dict[str, str] = {
     "previous_month": "the previous month",
     "first_month": "the first month",
     "previous_year": "the same month a year earlier",
 }
 
 
-def reference_windows(months: list[TimeWindow], baseline: str) -> list[TimeWindow | None]:
-    """Baseline window for each study month (None = this month is itself the baseline)."""
+@dataclass(frozen=True)
+class BuildupParams:
+    """Thresholds of the build-up analysis (the change threshold comes from the detector).
+
+    Attributes:
+        sensitivity: Which detector threshold to use.
+        min_significant_ha: Clusters smaller than this never count, whatever the noise.
+        zone_min_ha: Smallest zone.
+        active_share: A zone is active in a month if this share of it changed ...
+        active_db: ... or its mean VH backscatter changed by at least this many dB.
+        buildup_min_ha: A build-up month adds at least this much new area ...
+        buildup_min_months: ... for at least this many consecutive months ...
+        background_factor: ... and at least this many times the typical month.
+        buildup_min_share: For small AOIs ``buildup_min_ha`` is capped at this share of the
+            AOI area, otherwise it could never be reached.
+        noise_margin_m: None measures the noise floor over the whole download (strict).
+            A distance measures it only within the AOI grown by that much: the largest
+            chance cluster grows with the area searched, so this is fairer for a small AOI.
+        optical: Thresholds of the optical check.
+    """
+
+    sensitivity: Sensitivity = "normal"
+    min_significant_ha: float = 0.3
+    zone_min_ha: float = 0.5
+    active_share: float = 0.25
+    active_db: float = 3.0
+    buildup_min_ha: float = 2.0
+    buildup_min_months: int = 2
+    background_factor: float = 2.5
+    buildup_min_share: float = 0.1
+    noise_margin_m: float | None = None
+    optical: OpticalParams = field(default_factory=OpticalParams)
+
+    @classmethod
+    def for_sensitivity(cls, sensitivity: Sensitivity) -> BuildupParams:
+        """Default parameters, or the high-sensitivity ones.
+
+        High sensitivity finds weaker and smaller changes (0.1 ha) and judges the noise
+        locally. It finds small structures and slow change, but raises more false alarms.
+        """
+        if sensitivity == "normal":
+            return cls()
+        return cls(
+            sensitivity="high",
+            min_significant_ha=0.1,
+            zone_min_ha=0.1,
+            active_db=2.0,
+            buildup_min_ha=0.3,
+            noise_margin_m=100.0,
+        )
+
+
+# ---------------------------------------------------------------------- results
+@dataclass
+class MonthChange:
+    """Radar change of one study month compared with its baseline.
+
+    Attributes:
+        month: The study month.
+        passes: Number of Sentinel-1 passes in the baseline and in the month.
+        is_baseline: The month is the baseline itself (first month of a monthly scan).
+        change: Change map restricted to the AOI; None if the month was not compared.
+        new: Significant increase (new radar-bright area).
+        removed: Significant decrease (radar-bright area that disappeared).
+        new_ha: Area of ``new``.
+        removed_ha: Area of ``removed``.
+        threshold_ha: Smallest cluster that counted this month (noise floor based).
+        noise_ha: Noise floor of the baseline and of the month.
+    """
+
+    month: TimeWindow
+    passes: tuple[int, int]
+    is_baseline: bool = False
+    change: ChangeMap | None = None
+    new: np.ndarray | None = None
+    removed: np.ndarray | None = None
+    new_ha: float | None = None
+    removed_ha: float | None = None
+    threshold_ha: float | None = None
+    noise_ha: list[float] = field(default_factory=list)
+
+    @property
+    def compared(self) -> bool:
+        """Whether the month had enough passes (and a baseline) to be compared."""
+        return self.change is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-friendly summary."""
+        return {
+            "month": self.month.start.strftime("%Y-%m"),
+            "baseline": self.is_baseline,
+            "passes": list(self.passes),
+            "new_ha": self.new_ha,
+            "removed_ha": self.removed_ha,
+            "threshold_ha": self.threshold_ha,
+            "noise_ha": self.noise_ha,
+        }
+
+
+@dataclass
+class ZoneMonth:
+    """One zone in one month.
+
+    Attributes:
+        month: First day of the month.
+        active: Changed significantly this month; None if the month was not compared.
+        share: Share of the zone that changed significantly.
+        vh_db: Mean VH change over the zone, in dB.
+        vv_db: Mean VV change over the zone, in dB.
+        optical: Optical check, done for active months only.
+    """
+
+    month: date
+    active: bool | None
+    share: float = 0.0
+    vh_db: float = 0.0
+    vv_db: float = 0.0
+    optical: OpticalCheck | None = None
+
+
+@dataclass
+class Zone:
+    """A place where radar return changed, followed through all study months.
+
+    Attributes:
+        id: ``"1"``, ``"2"``, ... for increases and ``"L1"``, ... for decreases.
+        kind: ``"more"`` (new radar-bright area) or ``"less"`` (radar-bright area gone).
+        mask: ``(H, W)`` pixels of the zone.
+        area_ha: Zone area.
+        lat: Latitude of the zone centre.
+        lon: Longitude of the zone centre.
+        bbox: Pixel bounding box ``(row0, col0, row1, col1)``, end exclusive.
+        months: One entry per study month.
+        first: First active month.
+        peak: Month with the strongest VH change in the zone's direction.
+        last: Last active month.
+        still_there_at_end: Active in the final month. None with a month-to-month
+            baseline, where "active" means "changed during that month".
+    """
+
+    id: str
+    kind: ZoneKind
+    mask: np.ndarray
+    area_ha: float
+    lat: float
+    lon: float
+    bbox: tuple[int, int, int, int]
+    months: list[ZoneMonth]
+    first: date | None = None
+    peak: date | None = None
+    last: date | None = None
+    still_there_at_end: bool | None = None
+
+    @property
+    def active_months(self) -> int:
+        """Number of months the zone was active."""
+        return sum(1 for month in self.months if month.active)
+
+    @property
+    def peak_vh_db(self) -> float | None:
+        """VH change in the peak month."""
+        active = [m for m in self.months if m.active]
+        if not active:
+            return None
+        sign = 1 if self.kind == "more" else -1
+        return max(active, key=lambda m: sign * m.vh_db).vh_db
+
+    @property
+    def optical_confirmed(self) -> list[date]:
+        """Months in which optical images confirm the change."""
+        return [
+            month.month
+            for month in self.months
+            if month.optical is not None and month.optical.status == OpticalStatus.CONFIRMED
+        ]
+
+    @property
+    def optical_tested(self) -> int:
+        """Number of active months that had clear optical images."""
+        return sum(1 for m in self.months if m.optical is not None and m.optical.tested)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-friendly summary (without the mask)."""
+        return {
+            "zone": self.id,
+            "kind": self.kind,
+            "area_ha": self.area_ha,
+            "lat": self.lat,
+            "lon": self.lon,
+            "first": _month_label(self.first),
+            "peak": _month_label(self.peak),
+            "peak_vh_db": self.peak_vh_db,
+            "last": _month_label(self.last),
+            "months_active": self.active_months,
+            "still_there_at_end": self.still_there_at_end,
+            "optical_confirmed_months": len(self.optical_confirmed),
+            "optical_tested_months": self.optical_tested,
+            "bbox": list(self.bbox),
+        }
+
+
+@dataclass(frozen=True)
+class Scan:
+    """One scan made by :func:`analyse_with_fallback`."""
+
+    sensitivity: Sensitivity
+    baseline: Baseline
+    found: bool
+    headline: str
+
+
+@dataclass
+class BuildupResult:
+    """Everything the build-up analysis found.
+
+    Attributes:
+        months: The study months.
+        baseline: What each month was compared with.
+        params: Thresholds used.
+        detector: Name of the change detector.
+        detector_unit: Unit of the detector's scores.
+        threshold: Detector threshold used.
+        month_changes: Radar change per month.
+        zones: Increase zones (largest activity first), then decrease zones.
+        verdict: Conclusion and explanation.
+        region: AOI mask on the grid (None: the whole grid).
+        scans: The scans run to get this result (see :func:`analyse_with_fallback`).
+    """
+
+    months: list[TimeWindow]
+    baseline: Baseline
+    params: BuildupParams
+    detector: str
+    detector_unit: str
+    threshold: float
+    month_changes: list[MonthChange]
+    zones: list[Zone]
+    verdict: Verdict
+    region: np.ndarray | None = None
+    scans: list[Scan] = field(default_factory=list)
+
+    @property
+    def found_activity(self) -> bool:
+        """Any significant new or removed radar-bright area in any month."""
+        return any(
+            (change.new_ha or 0) > 0 or (change.removed_ha or 0) > 0
+            for change in self.month_changes
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-friendly summary."""
+        return {
+            "baseline": self.baseline,
+            "sensitivity": self.params.sensitivity,
+            "detector": self.detector,
+            "threshold": self.threshold,
+            "verdict": self.verdict.to_dict(),
+            "months": [change.to_dict() for change in self.month_changes],
+            "zones": [zone.to_dict() for zone in self.zones],
+            "scans": [asdict(scan) for scan in self.scans],
+        }
+
+
+# ---------------------------------------------------------------------- planning
+def reference_windows(months: list[TimeWindow], baseline: Baseline) -> list[TimeWindow | None]:
+    """The baseline window of each study month (None: the month is itself the baseline)."""
     if baseline == "previous_year":
-        return [m.previous_year() for m in months]
+        return [month.previous_year() for month in months]
     if baseline == "previous_month":
         return [None, *months[:-1]]
     if baseline == "first_month":
-        return [None, *([months[0]] * (len(months) - 1))]
+        return [None] + [months[0]] * (len(months) - 1)
     raise ValueError(f"Unknown baseline {baseline!r} (use one of {', '.join(BASELINES)})")
 
 
-def data_start(months: list[TimeWindow], baseline: str):
-    """First date that has to be downloaded."""
-    return months[0].previous_year().start if baseline == "previous_year" else months[0].start
+def data_start(months: list[TimeWindow], baseline: Baseline) -> date:
+    """First day that has to be downloaded."""
+    if baseline == "previous_year":
+        return months[0].previous_year().start
+    return months[0].start
 
 
-def month_windows(start: str, end: str) -> list[TimeWindow]:
-    a = date.fromisoformat(start + "-01")
-    b = date.fromisoformat(end + "-01")
-    out = []
-    while a <= b:
-        out.append(TimeWindow(a, a + relativedelta(months=1) - relativedelta(days=1)))
-        a += relativedelta(months=1)
-    return out
-
-
-def _sub(stack: ImageStack, w: TimeWindow) -> ImageStack:
-    return stack.subset(w)
-
-
-# ------------------------------------------------------------------ SAR
+# ---------------------------------------------------------------------- radar per month
 class ChangeCache:
-    """Change maps depend only on the passes and the filter sizes, not on the detection
-    thresholds, so they are shared between months and between the normal and fallback scans."""
+    """Remembers change maps between months and between scans.
 
-    def __init__(self):
-        self._d: dict = {}
+    Change maps depend only on the passes and the detector, not on the thresholds, so the
+    normal and high-sensitivity scans share them. Use one cache per detector.
+    """
 
-    @staticmethod
-    def _key(st: ImageStack) -> tuple:
-        return (tuple(st.dates), st.data.shape)
+    def __init__(self, detector: ChangeDetector) -> None:
+        self.detector = detector
+        self._changes: dict[tuple[Any, ...], ChangeMap] = {}
+        self._noise: dict[tuple[Any, ...], ChangeMap | None] = {}
 
-    def change(self, ref: ImageStack, now: ImageStack, sp: site.SiteParams, valid: np.ndarray) -> dict:
-        k = ("c", self._key(ref), self._key(now), sp.highpass_px, sp.smooth_px, valid.tobytes())
-        if k not in self._d:
-            self._d[k] = site.backscatter_change(ref, now, sp, valid)
-        return self._d[k]
+    def change(self, before: ImageStack, after: ImageStack, valid: np.ndarray) -> ChangeMap:
+        """``detector.compare(before, after, valid)``, cached."""
+        key = (_stack_key(before), _stack_key(after), valid.tobytes())
+        if key not in self._changes:
+            self._changes[key] = self.detector.compare(before, after, valid)
+        return self._changes[key]
 
-    def noise(self, st: ImageStack, sp: site.SiteParams) -> dict | None:
-        k = ("n", self._key(st), sp.highpass_px, sp.smooth_px)
-        if k not in self._d:
-            self._d[k] = site.noise_change(st, sp)
-        return self._d[k]
-
-
-def sar_month(s1_now: ImageStack, s1_ref: ImageStack, valid: np.ndarray, p: BuildupParams,
-              pixel_area_ha: float, region: np.ndarray | None = None,
-              noise_region: np.ndarray | None = None, cache: ChangeCache | None = None) -> dict:
-    """`valid`: where the filters are reliable (the downloaded context area minus a border).
-    `region`: where change is reported (the user's AOI); defaults to `valid`."""
-    sp = p.site
-    cache = cache or ChangeCache()
-    ch = cache.change(s1_ref, s1_now, sp, valid)
-    if region is not None:
-        ch = {k: np.where(region, v, 0.0) for k, v in ch.items()}
-    noise = [n for n in (site.noise_floor_ha(st, sp, pixel_area_ha, noise_region, cache.noise(st, sp))
-                         for st in (s1_ref, s1_now)) if n is not None]
-    thr = max([sp.min_significant_ha, *(1.1 * n for n in noise)])
-    masks = {}
-    for sign, name in ((1, "new"), (-1, "removed")):
-        m = (sign * ch["VV"] > sp.change_db) | (sign * ch["VH"] > sp.change_db)
-        lab, n = ndimage.label(m, np.ones((3, 3)))
-        if n:
-            sizes = ndimage.sum(m, lab, range(1, n + 1)) * pixel_area_ha
-            m = np.isin(lab, np.nonzero(sizes >= thr)[0] + 1)
-        masks[name] = m
-    return {"change": ch, "threshold_ha": round(thr, 2), "noise_ha": noise,
-            "new": masks["new"], "removed": masks["removed"],
-            "new_ha": round(float(masks["new"].sum() * pixel_area_ha), 2),
-            "removed_ha": round(float(masks["removed"].sum() * pixel_area_ha), 2),
-            "passes": (len(s1_ref.dates), len(s1_now.dates))}
+    def noise(self, s1: ImageStack) -> ChangeMap | None:
+        """``noise_change(detector, s1)``, cached."""
+        key = _stack_key(s1)
+        if key not in self._noise:
+            self._noise[key] = noise_change(self.detector, s1)
+        return self._noise[key]
 
 
-def make_zones(new_masks: list[np.ndarray], p: BuildupParams, pixel_area_ha: float) -> np.ndarray:
-    """Union of significant 'new' areas over all months -> labelled zones (0 = none)."""
-    u = np.any(new_masks, axis=0) if new_masks else np.zeros((1, 1), bool)
-    u = ndimage.binary_closing(ndimage.binary_dilation(u, iterations=1), np.ones((3, 3)))
-    lab, n = ndimage.label(u, np.ones((3, 3)))
-    keep = np.zeros_like(lab)
-    sizes = np.asarray(ndimage.sum(u, lab, range(1, n + 1)) * pixel_area_ha if n else [])
-    big = [i for i in np.argsort(-sizes) if sizes[i] >= p.zone_min_ha]   # 1 = largest
-    for k, i in enumerate(big, 1):
-        keep[lab == i + 1] = k
-    return keep
+def _stack_key(stack: ImageStack) -> tuple[Any, ...]:
+    return tuple(stack.dates), stack.data.shape
 
 
-def _is_active(x: dict, zm: np.ndarray, kind: str, p: BuildupParams) -> tuple[bool, float, float]:
-    key, sign = ("new", 1) if kind == "more" else ("removed", -1)
-    share, dvh = float(x[key][zm].mean()), float(x["change"]["VH"][zm].mean())
-    return (share >= p.active_share or sign * dvh >= p.active_db), share, dvh
+@dataclass(frozen=True)
+class _Grid:
+    """Masks on the radar grid shared by all months of one analysis."""
+
+    valid: np.ndarray  # data in all periods, away from the border
+    report: np.ndarray | None  # where change is reported (the AOI); None: everywhere valid
+    noise: np.ndarray | None  # where the noise floor is measured; None: everywhere
+    pixel_area_ha: float
 
 
-def _drop_inactive(zones: np.ndarray, sar: list[dict], p: BuildupParams, kind: str = "more") -> np.ndarray:
-    """Keep only zones that are active in at least one month; renumber by peak activity."""
-    keep = []
-    for z in range(1, int(zones.max()) + 1):
-        zm = zones == z
-        score = 0.0
-        for x in sar:
-            if "new" not in x:
-                continue
-            act, _share, dvh = _is_active(x, zm, kind, p)
-            dvh = abs(dvh)
-            if act:
-                score = max(score, zm.sum() * max(dvh, 0.1))
-        if score:
-            keep.append((score, z))
-    out = np.zeros_like(zones)
-    for k, (_, z) in enumerate(sorted(keep, reverse=True), 1):
-        out[zones == z] = k
-    return out
+def compare_month(
+    month: TimeWindow,
+    now: ImageStack,
+    reference: ImageStack | None,
+    grid: _Grid,
+    threshold: float,
+    params: BuildupParams,
+    cache: ChangeCache,
+) -> MonthChange:
+    """Significant radar change of one month compared with its baseline passes."""
+    if reference is None:
+        return MonthChange(month, (len(now.dates), len(now.dates)), is_baseline=True)
+    passes = (len(reference.dates), len(now.dates))
+    if min(passes) < 2:
+        return MonthChange(month, passes)
+
+    change = cache.change(reference, now, grid.valid)
+    if grid.report is not None:
+        change = change.restricted_to(grid.report)
+    noise = []
+    for stack in (reference, now):
+        noise_map = cache.noise(stack)
+        if noise_map is not None:
+            noise.append(noise_floor_ha(noise_map, threshold, grid.pixel_area_ha, grid.noise))
+    min_cluster_ha = max([params.min_significant_ha, *(1.1 * n for n in noise)])
+
+    area = grid.pixel_area_ha
+    new = radar.clusters_at_least(change.increased(threshold), min_cluster_ha, area)
+    removed = radar.clusters_at_least(change.decreased(threshold), min_cluster_ha, area)
+    return MonthChange(
+        month,
+        passes,
+        change=change,
+        new=new,
+        removed=removed,
+        new_ha=round(float(new.sum() * area), 2),
+        removed_ha=round(float(removed.sum() * area), 2),
+        threshold_ha=round(min_cluster_ha, 2),
+        noise_ha=noise,
+    )
 
 
-# ------------------------------------------------------------------ EO
-def clearest(s2: ImageStack, region: np.ndarray, min_clear: float) -> int | None:
-    if s2 is None or not len(s2.dates) or not region.any():
-        return None
-    v = np.array([s2.valid[t][region].mean() for t in range(len(s2.dates))])
-    t = int(v.argmax())
-    return t if v[t] >= min_clear else None
+# ---------------------------------------------------------------------- zones
+def merge_into_zones(
+    masks: list[np.ndarray], min_area_ha: float, pixel_area_ha: float
+) -> list[np.ndarray]:
+    """Merge significant areas of all months into zones, largest first.
+
+    Areas closer than about two pixels are joined, so a group of vehicles becomes one zone.
+    """
+    if not masks:
+        return []
+    union = np.any(masks, axis=0)
+    union = ndimage.binary_closing(ndimage.binary_dilation(union), np.ones((3, 3)))
+    labels, count = ndimage.label(union, radar.EIGHT_NEIGHBOURS)
+    if count == 0:
+        return []
+    sizes_ha = np.bincount(labels.ravel())[1:] * pixel_area_ha
+    by_size = [i for i in np.argsort(-sizes_ha) if sizes_ha[i] >= min_area_ha]
+    return [labels == i + 1 for i in by_size]
 
 
-def _texture(img_vis: np.ndarray) -> np.ndarray:
-    """Local contrast (3x3 std / mean) of visible brightness: rows of vehicles, tents and
-    containers make a fine-grained, high-contrast pattern; fields, forest canopy and snow are smooth."""
-    b = np.nan_to_num(img_vis.mean(-1))
-    m = ndimage.uniform_filter(b, 3)
-    v = ndimage.uniform_filter(b * b, 3) - m * m
-    return np.sqrt(np.clip(v, 0, None)) / (m + 50.0)
+def zone_month(
+    zone: np.ndarray, change: MonthChange, kind: ZoneKind, params: BuildupParams
+) -> ZoneMonth:
+    """How the zone changed in one month (without the optical check)."""
+    if change.change is None:
+        return ZoneMonth(change.month.start, active=None)
+    significant = change.new if kind == "more" else change.removed
+    assert significant is not None
+    share = float(significant[zone].mean())
+    vh_db = float(change.change.vh_db[zone].mean())
+    sign = 1 if kind == "more" else -1
+    active = share >= params.active_share or sign * vh_db >= params.active_db
+    return ZoneMonth(
+        change.month.start,
+        active=active,
+        share=round(share, 2),
+        vh_db=round(vh_db, 1),
+        vv_db=round(float(change.change.vv_db[zone].mean()), 1),
+    )
 
 
-def _snowy(s2: ImageStack, t: int, region: np.ndarray) -> bool:
-    g, sw = s2.data[t][..., s2.bands.index("B03")], s2.data[t][..., s2.bands.index("B11")]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ndsi = (g - sw) / (g + sw)
-    return bool(np.nanmean(ndsi[region] > 0.4) > 0.5)
+def _activity_score(months: list[ZoneMonth], zone_px: int) -> float:
+    """Ranks zones: size times the strongest VH change of an active month."""
+    scores = [zone_px * max(abs(m.vh_db), 0.1) for m in months if m.active]
+    return max(scores, default=0.0)
 
 
-def _zone_texture_ratio(s2: ImageStack, t: int, zone: np.ndarray, ring: np.ndarray) -> float | None:
-    vis = s2.data[t][..., [s2.bands.index(b) for b in ("B02", "B03", "B04")]]
-    ok = np.isfinite(vis).all(-1)
-    if ok[zone].mean() < 0.6 or ok[ring].mean() < 0.6:
-        return None
-    tex = _texture(vis)
-    rz, rr = np.median(tex[zone & ok]), np.median(tex[ring & ok])
-    return float(rz / (rr + 1e-6))
+def _active_zones(
+    masks: list[np.ndarray],
+    changes: list[MonthChange],
+    kind: ZoneKind,
+    params: BuildupParams,
+) -> list[tuple[np.ndarray, list[ZoneMonth]]]:
+    """Zones that are active in at least one month, most active first."""
+    zones = []
+    for mask in masks:
+        months = [zone_month(mask, change, kind, params) for change in changes]
+        score = _activity_score(months, int(mask.sum()))
+        if score > 0:
+            zones.append((score, mask, months))
+    zones.sort(key=lambda zone: -zone[0])
+    return [(mask, months) for _, mask, months in zones]
 
 
-def eo_zone_check(s2: ImageStack, month: TimeWindow, before: TimeWindow, zone: np.ndarray,
-                  other_zones: np.ndarray, p: BuildupParams) -> dict:
-    """Does optical show more fine-grained structure in the zone (vs. its surroundings) now than
-    before the zone became active? Same-scene ratios cancel snow / season / illumination."""
-    outer = ndimage.binary_dilation(zone, iterations=p.ring_px[1])
-    inner = ndimage.binary_dilation(zone, iterations=p.ring_px[0])
-    ring = outer & ~inner & ~other_zones
-    now = s2.subset(month)
-    t = clearest(now, outer, p.eo_min_clear)
-    if t is None:
-        return {"status": "no clear image", "score": None, "date_now": None, "date_ref": None}
-    r_now = _zone_texture_ratio(now, t, zone, ring)
-    snow_now = _snowy(now, t, outer)
-    pre = s2.subset(before)
-    cands = [(i, _zone_texture_ratio(pre, i, zone, ring)) for i in range(len(pre.dates))]
-    cands = [(i, r) for i, r in cands if r is not None]
-    same = [(i, r) for i, r in cands if _snowy(pre, i, outer) == snow_now] or cands
-    if r_now is None or not same:
-        return {"status": "no clear image", "score": None, "date_now": str(now.dates[t]), "date_ref": None}
-    r_ref = float(np.median([r for _, r in same]))
-    score = r_now / max(r_ref, 1e-6)
-    return {"status": "confirmed" if (score >= p.eo_score and r_now >= 1.2) else "no visible change",
-            "score": round(score, 2), "texture_now": round(r_now, 2), "texture_before": round(r_ref, 2),
-            "snow": snow_now, "date_now": str(now.dates[t]),
-            "date_ref": f"{len(same)} scenes {before.start}..{before.end}"}
+def _optical_reference(
+    months: list[TimeWindow], first_active: int, baseline: Baseline
+) -> TimeWindow | None:
+    """The 12 months before a zone became active, limited to what was downloaded."""
+    start = months[first_active].start - relativedelta(months=12)
+    if baseline != "previous_year":
+        start = max(start, months[0].start)
+    end = months[first_active].start - timedelta(days=1)
+    return TimeWindow(start, end) if start <= end else None
 
 
-# ------------------------------------------------------------------ orchestration
-@dataclass
-class BuildupResult:
-    months: list[TimeWindow]
-    sar: list[dict]
-    zones: np.ndarray
-    zone_rows: list[dict]           # per zone summary
-    cells: dict                     # (zone_id, month_idx) -> dict(dVH, dVV, share, active, eo)
-    verdict: dict
-    less_zones: np.ndarray | None = None   # areas with LESS radar return than the baseline
-    baseline: str = "previous_month"
-    region: np.ndarray | None = None       # AOI mask on the grid (None = whole grid)
+def _describe_zone(
+    zone_id: str,
+    kind: ZoneKind,
+    mask: np.ndarray,
+    months: list[ZoneMonth],
+    windows: list[TimeWindow],
+    s1: ImageStack,
+    baseline: Baseline,
+) -> Zone:
+    rows, cols = np.nonzero(mask)
+    lon, lat = s1.pixel_to_lonlat(float(rows.mean()), float(cols.mean()))
+    active = [i for i, month in enumerate(months) if month.active]
+    sign = 1 if kind == "more" else -1
+    peak = max(active, key=lambda i: sign * months[i].vh_db) if active else None
+    return Zone(
+        id=zone_id,
+        kind=kind,
+        mask=mask,
+        area_ha=round(float(mask.sum() * s1.pixel_area_ha), 2),
+        lat=round(lat, 5),
+        lon=round(lon, 5),
+        bbox=(int(rows.min()), int(cols.min()), int(rows.max()) + 1, int(cols.max()) + 1),
+        months=months,
+        first=windows[active[0]].start if active else None,
+        peak=windows[peak].start if peak is not None else None,
+        last=windows[active[-1]].start if active else None,
+        still_there_at_end=None if baseline == "previous_month" else bool(months[-1].active),
+    )
 
 
-def analyse(s1: ImageStack, s2: ImageStack | None, months: list[TimeWindow],
-            to_lonlat, p: BuildupParams | None = None, baseline: str = "previous_month",
-            region: np.ndarray | None = None, cache: ChangeCache | None = None) -> BuildupResult:
-    """`region`: boolean AOI mask on the s1 grid. Pass it when the data covers a context buffer
-    around the AOI (filters need ~150 m of surroundings); only change inside it is reported."""
-    from dataclasses import replace
+def _check_optical(
+    zones: list[Zone],
+    s2: ImageStack,
+    windows: list[TimeWindow],
+    baseline: Baseline,
+    params: OpticalParams,
+) -> None:
+    """Add an optical check to every active month of every zone."""
+    all_zones = np.any([zone.mask for zone in zones], axis=0) if zones else None
+    for zone in zones:
+        active = [i for i, month in enumerate(zone.months) if month.active]
+        reference = _optical_reference(windows, active[0], baseline) if active else None
+        if reference is None or all_zones is None:
+            continue
+        others = all_zones & ~zone.mask
+        for i in active:
+            zone.months[i].optical = check_zone(
+                s2, windows[i], reference, zone.mask, others, zone.kind, params
+            )
 
-    p = p or BuildupParams()
-    cache = cache or ChangeCache()
-    area = s1.pixel_area_ha
-    refs = reference_windows(months, baseline)
-    s1_now = [_sub(s1, m) for m in months]
-    s1_ref = [_sub(s1, r) if r is not None else None for r in refs]
-    valid = site.footprint([x for x in s1_now + s1_ref if x is not None and len(x.dates)], p.site)
-    if region is not None:
-        report = region & valid
-        # Verdict thresholds are absolute hectares; a small AOI could never reach them.
-        region_ha = float(report.sum() * area)
-        p = replace(p, buildup_min_ha=min(p.buildup_min_ha,
-                                          max(p.site.min_significant_ha, p.buildup_min_share * region_ha)))
-    else:
-        report = None
+
+# ---------------------------------------------------------------------- analysis
+def analyse(
+    s1: ImageStack,
+    s2: ImageStack | None,
+    months: list[TimeWindow],
+    detector: ChangeDetector,
+    params: BuildupParams | None = None,
+    baseline: Baseline = "previous_month",
+    region: np.ndarray | None = None,
+    cache: ChangeCache | None = None,
+) -> BuildupResult:
+    """Run one build-up scan.
+
+    Args:
+        s1: Sentinel-1 passes covering the study months and their baselines.
+        s2: Sentinel-2 scenes on the same grid (None: skip the optical check).
+        months: The study months, in order.
+        detector: Change detector.
+        params: Thresholds; defaults to normal sensitivity.
+        baseline: What each month is compared with.
+        region: ``(H, W)`` AOI mask. Pass it when the data includes surroundings of the
+            AOI (filters need them); only change inside the AOI is reported.
+        cache: Change maps from an earlier scan with the same detector.
+    """
+    params = params or BuildupParams()
+    cache = cache or ChangeCache(detector)
+    threshold = detector.threshold(params.sensitivity)
+
+    now = [s1.subset(month) for month in months]
+    references = [
+        s1.subset(window) if window is not None else None
+        for window in reference_windows(months, baseline)
+    ]
+    grid, params = _prepare_grid(now, references, detector, params, region, s1.pixel_area_ha)
+    changes = [
+        compare_month(month, current, reference, grid, threshold, params, cache)
+        for month, current, reference in zip(months, now, references, strict=True)
+    ]
+
+    zones = []
+    kinds: tuple[tuple[ZoneKind, str], ...] = (("more", ""), ("less", "L"))
+    for kind, prefix in kinds:
+        masks = [c.new if kind == "more" else c.removed for c in changes if c.compared]
+        candidates = merge_into_zones(
+            [m for m in masks if m is not None], params.zone_min_ha, s1.pixel_area_ha
+        )
+        for number, (mask, zone_months) in enumerate(
+            _active_zones(candidates, changes, kind, params), start=1
+        ):
+            zones.append(
+                _describe_zone(f"{prefix}{number}", kind, mask, zone_months, months, s1, baseline)
+            )
+    if s2 is not None:
+        _check_optical(zones, s2, months, baseline, params.optical)
+
+    verdict = decide_verdict(months, changes, zones, params, baseline, BASELINES[baseline])
+    return BuildupResult(
+        months=months,
+        baseline=baseline,
+        params=params,
+        detector=detector.name,
+        detector_unit=detector.unit,
+        threshold=threshold,
+        month_changes=changes,
+        zones=zones,
+        verdict=verdict,
+        region=grid.report,
+    )
+
+
+def _prepare_grid(
+    now: list[ImageStack],
+    references: list[ImageStack | None],
+    detector: ChangeDetector,
+    params: BuildupParams,
+    region: np.ndarray | None,
+    pixel_area_ha: float,
+) -> tuple[_Grid, BuildupParams]:
+    """Masks for the whole analysis, and parameters adjusted to the AOI size."""
+    stacks = [s for s in [*now, *references] if s is not None and s.dates]
+    valid = radar.footprint(stacks, detector.border_px)
+    report = region & valid if region is not None else None
+    if report is not None:
+        # The verdict thresholds are in hectares; a small AOI could never reach them.
+        region_ha = float(report.sum() * pixel_area_ha)
+        min_ha = max(params.min_significant_ha, params.buildup_min_share * region_ha)
+        params = replace(params, buildup_min_ha=min(params.buildup_min_ha, min_ha))
     noise_region = None
-    if p.noise_margin_m is not None:
-        px_m = float(np.sqrt(area * 1e4))
+    if params.noise_margin_m is not None:
+        pixel_m = float(np.sqrt(pixel_area_ha * 10_000))
+        margin_px = max(int(params.noise_margin_m / pixel_m), 1)
         base = report if report is not None else valid
-        noise_region = ndimage.binary_dilation(base, iterations=max(int(p.noise_margin_m / px_m), 1)) & valid
-    sar = []
-    for a, b in zip(s1_now, s1_ref):
-        if b is None:
-            sar.append({"missing": True, "baseline": True, "new_ha": None, "removed_ha": None,
-                        "passes": (len(a.dates), len(a.dates))})
-        elif len(a.dates) < 2 or len(b.dates) < 2:
-            sar.append({"missing": True, "new_ha": None, "removed_ha": None,
-                        "passes": (len(b.dates), len(a.dates))})
-        else:
-            sar.append(sar_month(a, b, valid, p, area, report, noise_region, cache))
-    zones = _drop_inactive(make_zones([x["new"] for x in sar if "new" in x], p, area), sar, p, "more")
-    less = _drop_inactive(make_zones([x["removed"] for x in sar if "removed" in x], p, area), sar, p, "less")
-    cells, rows = {}, []
-    for kind, zl, prefix in (("more", zones, ""), ("less", less, "L")):
-        for z in range(1, int(zl.max()) + 1):
-            zid = f"{prefix}{z}"
-            zm = zl == z
-            actives = []
-            for i, x in enumerate(sar):
-                if x.get("missing"):
-                    cells[(zid, i)] = {"active": None}
-                    actives.append(False)
-                    continue
-                act, share, dvh = _is_active(x, zm, kind, p)
-                cells[(zid, i)] = {"active": act, "share": round(share, 2), "dVH": round(dvh, 1),
-                                   "dVV": round(float(x["change"]["VV"][zm].mean()), 1), "eo": None}
-                actives.append(act)
-            if any(actives) and s2 is not None:
-                fa = actives.index(True)
-                # Optical "before": the 12 months before the zone became active (only what was
-                # downloaded: with a monthly baseline the data starts at the first month).
-                lo = months[fa].start - relativedelta(months=12)
-                if baseline != "previous_year":
-                    lo = max(lo, months[0].start)
-                before = TimeWindow(lo, months[fa].start - relativedelta(days=1))
-                others = ((zones > 0) | (less > 0)) & ~zm
-                for i, act in enumerate(actives):
-                    if act:
-                        e = eo_zone_check(s2, months[i], before, zm, others, p)
-                        if kind == "less" and e.get("score") is not None:   # texture should DROP
-                            e["status"] = ("confirmed" if e["score"] <= 1 / p.eo_score
-                                           else "no visible change")
-                        cells[(zid, i)]["eo"] = e
-            act_idx = [i for i, act in enumerate(actives) if act]
-            rr, cc = np.nonzero(zm)
-            lon, lat = to_lonlat(rr.mean(), cc.mean())
-            sign = 1 if kind == "more" else -1
-            peak = max(act_idx, key=lambda i: sign * cells[(zid, i)]["dVH"]) if act_idx else None
-            eo_conf = [months[i].start.strftime("%b %Y") for i in act_idx
-                       if (cells[(zid, i)].get("eo") or {}).get("status") == "confirmed"]
-            eo_tested = [i for i in act_idx if (cells[(zid, i)].get("eo") or {}).get("status") in
-                         ("confirmed", "no visible change")]
-            rows.append({
-                "zone": zid, "kind": kind, "area_ha": round(float(zm.sum() * area), 2),
-                "lat": round(lat, 5), "lon": round(lon, 5),
-                "first": months[act_idx[0]].start.strftime("%b %Y") if act_idx else None,
-                "peak": months[peak].start.strftime("%b %Y") if peak is not None else None,
-                "peak_dVH": cells[(zid, peak)]["dVH"] if peak is not None else None,
-                "last": months[act_idx[-1]].start.strftime("%b %Y") if act_idx else None,
-                "months_active": len(act_idx),
-                # With a month-to-month baseline "active" means "changed this month", so whether
-                # it is still there at the end is not known from activity alone.
-                "still_there_at_end": (bool(actives[-1]) if actives else False)
-                if baseline != "previous_month" else None,
-                "eo_confirmed_months": eo_conf, "eo_tested_months": len(eo_tested),
-                "bbox": [int(rr.min()), int(cc.min()), int(rr.max()) + 1, int(cc.max()) + 1],
-                "_mask": zm,
-            })
-    verdict = _verdict(months, sar, rows, p, baseline)
-    return BuildupResult(months, sar, zones, rows, cells, verdict, less, baseline, report)
+        noise_region = ndimage.binary_dilation(base, iterations=margin_px) & valid
+    return _Grid(valid, report, noise_region, pixel_area_ha), params
 
 
-def found_activity(res: BuildupResult) -> bool:
-    """Any significant new or removed radar-bright area in any month."""
-    return any((x.get("new_ha") or 0) > 0 or (x.get("removed_ha") or 0) > 0 for x in res.sar)
+def analyse_with_fallback(
+    s1: ImageStack,
+    s2: ImageStack | None,
+    months: list[TimeWindow],
+    detector: ChangeDetector,
+    baseline: Baseline = "previous_month",
+    region: np.ndarray | None = None,
+    scan: ScanMode = "auto",
+) -> BuildupResult:
+    """Scan at the requested sensitivity; with ``"auto"``, rescan when nothing is found.
 
-
-def analyse_with_fallback(s1: ImageStack, s2: ImageStack | None, months: list[TimeWindow], to_lonlat,
-                          baseline: str = "previous_month", region: np.ndarray | None = None,
-                          fallback: bool = True) -> tuple[BuildupResult, list[dict]]:
-    """Normal scan; if it finds nothing, rescan with high sensitivity (same baseline), and for a
-    month-to-month baseline also cumulatively vs. the first month (slow change never crosses the
-    monthly threshold). Returns the first scan that found something (else the normal one) and a
-    log of all scans run. A fallback result is marked low-confidence in its verdict."""
-    plan = [("normal", baseline, BuildupParams())]
-    if fallback:
-        plan.append(("high", baseline, sensitive_params()))
+    The automatic fallback first rescans at high sensitivity with the same baseline. With
+    a month-to-month baseline it then also scans cumulatively against the first month,
+    because slow change never crosses the monthly threshold. The first scan that finds
+    something is returned (otherwise the normal scan). A result found only by a fallback
+    scan is marked low-confidence.
+    """
+    plan: list[tuple[Sensitivity, Baseline]]
+    if scan == "auto":
+        plan = [("normal", baseline), ("high", baseline)]
         if baseline == "previous_month" and len(months) > 1:
-            plan.append(("high", "first_month", sensitive_params()))
-    scans, first, cache = [], None, ChangeCache()
-    for sensitivity, b, p in plan:
-        res = analyse(s1, s2, months, to_lonlat, p=p, baseline=b, region=region, cache=cache)
-        hit = found_activity(res)
-        scans.append({"sensitivity": sensitivity, "baseline": b, "found": hit,
-                      "headline": res.verdict["headline"]})
-        first = first or res
-        if hit:
+            plan.append(("high", "first_month"))
+    else:
+        plan = [(scan, baseline)]
+
+    cache = ChangeCache(detector)
+    scans: list[Scan] = []
+    results: list[BuildupResult] = []
+    for sensitivity, scan_baseline in plan:
+        params = BuildupParams.for_sensitivity(sensitivity)
+        result = analyse(s1, s2, months, detector, params, scan_baseline, region, cache)
+        scans.append(
+            Scan(sensitivity, scan_baseline, result.found_activity, result.verdict.headline)
+        )
+        log.info("Scan at %s sensitivity, %s: %s", sensitivity, scan_baseline, scans[-1].headline)
+        results.append(result)
+        if result.found_activity:
             break
-    else:  # nothing anywhere: report the normal scan, saying what else was tried
-        if len(scans) > 1:
-            tried = " and ".join("cumulative vs. the first month" if s["baseline"] == "first_month"
-                                 else f"vs. {BASELINES[s['baseline']]}" for s in scans[1:])
-            first.verdict["lines"].append(
-                f"Also rescanned with high sensitivity (3 dB, ≥ 0.1 ha), {tried}: nothing found either.")
-        return first, scans
+
+    chosen = results[-1] if results[-1].found_activity else results[0]
+    chosen.scans = scans
     if len(scans) > 1:
-        _mark_fallback(res, scans)
-    return res, scans
+        if chosen is results[0]:
+            chosen.verdict.lines.append(_nothing_found_line(scans, detector))
+        else:
+            chosen.verdict.mark_low_confidence(_fallback_lines(chosen, detector))
+    return chosen
 
 
-def _mark_fallback(res: BuildupResult, scans: list[dict]) -> None:
-    s = scans[-1]
-    how = ("cumulative vs. " + res.months[0].start.strftime("%B %Y")) if s["baseline"] == "first_month" \
-        else f"vs. {BASELINES[s['baseline']]}"
-    v = res.verdict
-    v.update(fallback=True, sensitivity="high", confidence="low",
-             headline=f"LOW-CONFIDENCE: {v['headline']}")
-    v["lines"] = [
-        (f"Nothing at normal sensitivity (4 dB, ≥ 0.3 ha). Found by the high-sensitivity rescan "
-         f"(3 dB, ≥ 0.1 ha, noise judged within 100 m of the AOI), {how}."),
-        ("Small or weak radar changes: could be a small structure, vehicles, or slow change, but also "
-         "vegetation, moisture or snow. Check the zone strips and optical images before relying on it."),
-        *v["lines"],
+def _scan_description(sensitivity: Sensitivity, detector: ChangeDetector) -> str:
+    params = BuildupParams.for_sensitivity(sensitivity)
+    threshold = detector.threshold(sensitivity)
+    unit = f" {detector.unit}" if detector.unit else ""
+    return f"{threshold:g}{unit}, ≥ {params.min_significant_ha:g} ha"
+
+
+def _baseline_description(baseline: Baseline, months: list[TimeWindow] | None = None) -> str:
+    if baseline == "first_month":
+        first = f"{months[0].start:%B %Y}" if months else "the first month"
+        return f"cumulative vs. {first}"
+    return f"vs. {BASELINES[baseline]}"
+
+
+def _nothing_found_line(scans: list[Scan], detector: ChangeDetector) -> str:
+    tried = " and ".join(_baseline_description(scan.baseline) for scan in scans[1:])
+    return (
+        f"Also rescanned with high sensitivity ({_scan_description('high', detector)}), "
+        f"{tried}: nothing found either."
+    )
+
+
+def _fallback_lines(result: BuildupResult, detector: ChangeDetector) -> list[str]:
+    noise = result.params.noise_margin_m
+    noise_text = f", noise judged within {noise:g} m of the AOI" if noise is not None else ""
+    return [
+        f"Nothing at normal sensitivity ({_scan_description('normal', detector)}). Found by "
+        f"the high-sensitivity rescan ({_scan_description('high', detector)}{noise_text}), "
+        f"{_baseline_description(result.baseline, result.months)}.",
+        "Small or weak radar changes: could be a small structure, vehicles, or slow change, "
+        "but also vegetation, moisture or snow. Check the zone strips and optical images "
+        "before relying on it.",
     ]
 
 
-def _verdict(months, sar, rows, p: BuildupParams, baseline: str = "previous_month") -> dict:
-    vs = BASELINES[baseline]
-    new = [x["new_ha"] or 0.0 for x in sar]
-    rem = [x["removed_ha"] or 0.0 for x in sar]
-    compared = [i for i, x in enumerate(sar) if not x.get("missing")]
-    if not any(new):
-        return {"buildup": False, "headline": "No significant new radar-bright areas found.",
-                "lines": [f"{len(compared)} month(s) compared with {vs}."]}
-    # Background over compared months only (the baseline month itself has no value).
-    new_c, rem_c = [new[i] for i in compared], [rem[i] for i in compared]
-    background = float(np.percentile(new_c, 25))  # robust even if the build-up spans half the period
-    # A build-up month: clearly above the normal month-to-month background AND one-sided
-    # (much more appeared than disappeared vs. the baseline).
-    flag = [n >= max(p.buildup_min_ha, p.background_factor * background) and n >= 2 * r
-            for n, r in zip(new, rem)]
-    runs, cur = [], []
-    for i, f in enumerate(flag):
-        if f:
-            cur.append(i)
-        elif cur:
-            runs.append(cur)
-            cur = []
-    if cur:
-        runs.append(cur)
-    longest = max(runs, key=len) if runs else []
-    buildup = len(longest) >= p.buildup_min_months
-    sequential = baseline == "previous_month"
-    if sequential and not buildup:
-        # Month-to-month, something that arrives and stays is "new" in one month only. Count it
-        # if it isn't reversed later (snow/ice spikes and short visits are removed again).
-        lasting = [i for i, f in enumerate(flag)
-                   if f and i < len(months) - 1 and sum(rem[i + 1:]) < 0.5 * new[i]]
-        if lasting:
-            longest, buildup = [max(lasting, key=lambda i: new[i])], True
-    peak_i = int(np.argmax(new))
-    fmt = lambda i: months[i].start.strftime("%B %Y")
-    lines = [f"Each month compared with {vs}.",
-             (f"Normal background: about {background:.1f} ha/month of new and "
-              f"{np.percentile(rem_c, 25):.1f} ha/month of removed radar-bright area (ordinary change).")]
-    if buildup:
-        a, b = longest[0], longest[-1]
-        growth = " → ".join(f"{new[i]:.1f}" for i in longest)
-        lines.append(f"Build-up from {fmt(a)} to {fmt(b)}: new area grew {growth} ha "
-                     f"(peak {new[peak_i]:.1f} ha in {fmt(peak_i)}, {new[peak_i] / max(background, 0.1):.0f}× background).")
-        # earliest activity of the zones that make up the build-up (can precede the area threshold)
-        bz = [r for r in rows if r["peak"] and any(r["peak"] == months[i].start.strftime("%b %Y") for i in longest)]
-        if bz:
-            firsts = sorted(bz, key=lambda r: months.index(next(m for m in months
-                                                             if m.start.strftime("%b %Y") == r["first"])))
-            if firsts[0]["first"] != months[a].start.strftime("%b %Y"):
-                lines.append(f"First signs already in {firsts[0]['first']} (Zone {firsts[0]['zone']}).")
-        after = list(range(b + 1, len(months)))
-        if after and sequential:
-            later_rem = sum(rem[b + 1:])
-            lines.append(f"Afterwards ({fmt(after[0])} – {fmt(after[-1])}): {later_rem:.1f} ha of radar-bright "
-                         "area disappeared again → " + ("most of it stayed." if later_rem < 0.5 * sum(
-                             new[i] for i in longest) else "much of it left again."))
-        elif after:
-            j = after[0]
-            gone = new[j] < max(p.buildup_min_ha, p.background_factor * background)
-            staying = [r["zone"] for r in rows if r["kind"] == "more" and r["still_there_at_end"]]
-            if gone and staying:
-                tail = (f"below the build-up threshold, but zone(s) {', '.join(map(str, staying))} "
-                        "still active at the end: partly still there.")
-            else:
-                tail = "back to background: most of it left." if gone else "still elevated."
-            lines.append(f"Afterwards, {fmt(j)}: {new[j]:.1f} ha → {tail}")
-        else:
-            lines.append("Still elevated at the end of the period.")
-    rflag = [r >= max(p.buildup_min_ha, p.background_factor * float(np.percentile(rem_c, 25))) and r >= 2 * n
-             for n, r in zip(new, rem)]
-    if any(rflag):
-        ms = [months[i].start.strftime("%b %Y") for i, f in enumerate(rflag) if f]
-        top_less = [r for r in rows if r["kind"] == "less"][:3]
-        lines.append(f"Decrease: less radar-bright area than {vs} in {', '.join(ms)} "
-                     f"(up to {max(rem):.1f} ha)" + (", mainly " + "; ".join(
-                         f"zone {r['zone']} ({r['area_ha']} ha at {r['lat']:.4f}N {r['lon']:.4f}E)"
-                         for r in top_less) if top_less else "") + ".")
-    for r in [r for r in rows if r["months_active"] and r["kind"] == "more"][:4]:
-        eo = (f"optical confirms ({', '.join(r['eo_confirmed_months'])})" if r["eo_confirmed_months"]
-              else "not confirmed by optical" if r["eo_tested_months"] else "no clear optical image")
-        lines.append(f"Zone {r['zone']}: {r['area_ha']} ha at {r['lat']:.4f}N {r['lon']:.4f}E, "
-                     f"{r['first']} → {r['last']}, strongest {r['peak']}; {eo}"
-                     + {True: "; still there at the end.", False: "; gone at the end.", None: "."}[
-                         r["still_there_at_end"]])
-    conf = [r for r in rows if r["eo_confirmed_months"] and r["kind"] == "more"]
-    tested = [r for r in rows if r["eo_tested_months"] and r["kind"] == "more"]
-    lines.append(f"Optical (Sentinel-2) confirms {len(conf)} of {len(tested)} 'more' zones that had a clear "
-                 f"image while active.")
-    single = [i for i, f in enumerate(flag) if f and not (i in longest and buildup)]
-    winter = [i for i in single if months[i].start.month in (12, 1, 2, 3)]
-    if winter:
-        lines.append("Single-month winter spike(s) in " + ", ".join(fmt(i) for i in winter)
-                     + ": often snow/ice on paved surfaces rather than objects; check the zone strips.")
-    if buildup:
-        head = (f"BUILD-UP DETECTED: {fmt(longest[0])} – {fmt(longest[-1])}, "
-                f"peak {new[peak_i]:.1f} ha of new metal/structure-like radar returns in {fmt(peak_i)}")
-    else:
-        head = (f"NO CLEAR BUILD-UP: largest month {fmt(peak_i)} with {new[peak_i]:.1f} ha "
-                f"(background {background:.1f} ha)")
-    return {"buildup": bool(buildup), "headline": head, "lines": lines, "series_ha": new,
-            "background_ha": background, "peak_month": months[peak_i].start.strftime("%b %Y"),
-            "buildup_months": [months[i].start.strftime("%Y-%m") for i in longest] if buildup else []}
+def _month_label(day: date | None) -> str | None:
+    return day.strftime("%Y-%m") if day else None

@@ -1,202 +1,162 @@
 # pixel-patrol
 
-Change detection for any area you draw as GeoJSON. pixel-patrol downloads Sentinel-2 L2A imagery
-through openEO, segments it and detects objects, then tells you what changed over a lookback period.
-
-```
-GeoJSON ──► AOI ──┐
-                  ├─► openEO (SENTINEL2_L2A, all bands, SCL cloud mask, clip)
-"last month" ─► TimeWindow ─► before / after median composites
-                                     │
-                         ChangeModel.segment()  (baseline | Tessera | your model)
-                                     │
-                         compare() ─► ChangeReport ─► summary.txt / report.json
-```
-
-## Airfield monitoring (`patrol`)
+Find new structures, vehicles and aircraft in any area you draw as GeoJSON, using free
+Copernicus satellite data: **Sentinel-1 radar** (works through clouds, sensitive to metal)
+and **Sentinel-2 optical** imagery (to confirm what the radar sees).
 
 ```bash
-pixel-patrol patrol aoi.geojson --credentials ~/openeo.cred --reference 2021 --open
-pixel-patrol view outputs          # local web page listing every report
+pixel-patrol area.geojson --start 2021-01 --end 2022-02
 ```
 
-- `--since` (default `last 3 months`) sets the monitored period. The report also breaks activity
-  down into the last 1, 2 and 3 months, computed from the same download.
-- `--reference 2021` compares with the same calendar period in 2021. It also accepts `1y` or a date range.
-- Data is downloaded in parallel (S2 L2A plus S1 GRD sigma0, both now and for the reference period)
-  over one shared openEO login, retrying on `429 Too Many Requests`. Files are cached in
-  `outputs/<aoi>/raw/`, and a cached file that covers a requested period is reused.
-- Output: `outputs/<aoi>/patrol_<period>[_vs_<year>]/report.html`, a self-contained page with a summary,
-  an object map, activity over time, the latest acquisitions with boxed detections, then vs now, and a
-  table of parking positions. `result.json` holds everything in machine-readable form.
-
-How objects are found (`analysis/objects.py`):
-1. **Hard-surface mask:** low NDVI (S2) and dark radar return (S1, since smooth concrete reflects radar
-   away from the sensor), limited to the main airfield. Plane-sized holes are filled, and bays along the
-   apron edges are included.
-2. **Sentinel-1 (main sensor):** on each pass, compact blobs 10 dB or more above that day's apron level.
-   Metal airframes are strong corner reflectors, and radar works through clouds.
-3. **Sentinel-2:** blobs that differ from the apron *and* from the pixel's own median over time,
-   so runway paint is ignored. Needs at least 5 clear dates.
-4. **Parking positions:** detections are grouped into positions, each with an occupancy (share of dates
-   with an object). `long-term` means most dates; `intermittent` means arrivals and departures.
-
-Limits: at 10 m/px this detects "something aircraft-sized and metallic is here", not the type.
-How strongly an aircraft returns radar depends on the orbit track (4 tracks, 6-day cycle), so
-counts are noisy from pass to pass; use the 6-day mean. Fixed metal structures on the airfield
-(e.g. at runway ends) show up as `long-term`.
-
-## Web UI (`serve`)
-
-```bash
-pip install -e ".[web]"
-pixel-patrol login                      # once, so the server has a cached openEO token
-pixel-patrol serve --open               # http://127.0.0.1:8000
-pixel-patrol serve --fake -o /tmp/pp    # no openEO: instant placeholder reports (UI work / QA)
+```
+GeoJSON + dates ──► download S1 + S2 via openEO (cached) ──► radar change per month
+                                                               │   (change detector:
+                                                               │    classic or a trained model)
+                                                               ▼
+                          report.html ◄── verdict ◄── zones + noise floor + optical check
 ```
 
-A dark-mode map page:
-1. **Area:** draw a rectangle or polygon (both editable after drawing), upload a GeoJSON file, or jump
-   to coordinates. Basemaps: dark, dark streets, satellite.
-2. **Analysis:** build-up check, object patrol, compare periods, land-cover change.
-3. **Dates:** depend on the analysis. You get presets (last 3/6/12 months, same month over the last 3 years, ...)
-   plus month/date pickers. A patrol can be compared with the same period N years earlier, with a given year,
-   or with a custom range.
-4. **Run:** the server checks the request and shows the plan (resolved windows, area, cache name) before
-   anything is downloaded.
-
-Jobs run one at a time in the background, because openEO rate-limits per account. The **Runs** tab polls
-status, shows the live log and summary, and links to the HTML report. **Edit & re-run** loads a past
-request back into the form. The **Reports** tab lists every `report.html` in the output dir, including
-ones from CLI runs. Job history is kept in `outputs/_web/jobs/`. AOIs are saved as
-`outputs/_web/aois/<name>_<hash>.geojson`; the geometry hash stops a redrawn area from reusing another
-area's cached downloads.
-
-| Path | Purpose |
-|---|---|
-| `src/pixel_patrol/web/app.py` | FastAPI app (`create_app(settings, runner)`): API, static UI, `/outputs` reports |
-| `src/pixel_patrol/web/schemas.py` | Structured requests (dates, months, years) → pipeline calls; all validation |
-| `src/pixel_patrol/web/jobs.py` | Background queue, per-job log capture, JSON persistence |
-| `src/pixel_patrol/web/runners.py` | `pipeline` runner (real) and `fake` runner (QA) |
-| `src/pixel_patrol/web/static/` | Plain ES modules, no build step; Leaflet + Leaflet.draw are vendored (works offline) |
-
-API: `GET /api/meta`, `POST /api/plan` (validate only), `POST /api/jobs`, `GET /api/jobs[/{id}]`,
-`DELETE /api/jobs/{id}` (cancels a queued job), `GET /api/reports`. Interactive docs are at `/docs`.
-
-### QA / automated testing
-
-```bash
-pip install -e ".[dev,web,e2e]" && python -m playwright install chromium
-pytest                        # unit + API tests (+ JS unit tests if node is installed)
-pytest -m e2e                 # browser tests: draw shapes, validation, run, report, failure, re-run
-pytest -m e2e --headed --slowmo 300   # watch them
-```
-
-The UI is built to be tested:
-- Every control has a `data-testid`.
-- `<body data-ready="true">` is set once the app has started, and `data-plan-state` (`no-aoi|pending|ok|error`)
-  tracks validation.
-- `window.pixelPatrol` exposes `setAoi(geojson)`, `getRequest()`, `setMode()`, `showTab()`, `jobs()` and the
-  Leaflet `map`, so tests don't have to simulate drawing.
-
-The browser tests use the **fake runner**: no openEO, a configurable delay (`PIXEL_PATROL_FAKE_DELAY`), and
-a failure on demand when the AOI name contains `fail`. They also block map tiles, so they run offline.
-`create_app(runner=callable)` accepts any runner, which lets tests check exactly which pipeline call a form
-produces. CI (`.github/workflows/ci.yml`) runs lint, unit and browser tests, and uploads Playwright traces
-when something fails.
-
-## Quick start
+## Install
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,ml]"
-pixel-patrol login                                   # one-time openEO (CDSE) OIDC login
-pixel-patrol analyze examples/aoi.geojson --since "last year" -v
+pip install -e .                  # the analysis
+pip install -e ".[ml]"            # + learned change detectors (PyTorch)
+pip install -e ".[web]"           # + the map UI
+pip install -e ".[dev,ml,web]"    # everything, for development
 ```
 
-Lookback options: `last week`, `last month`, `last quarter`, `last year`, `10d`, `6w`, `3m`, `2y`,
-or an explicit range `2024-01-01..2024-12-31`.
+The first run prints a login link for a free [Copernicus Data Space](https://dataspace.copernicus.eu)
+account; the token is cached afterwards. For servers and CI, see [Credentials](#credentials).
 
-Other commands:
-- `pixel-patrol fetch aoi.geojson --since 6m`: download the full cloud-masked time series (for training data).
-- `pixel-patrol analyze ... --model custom --weights model.pt`: run with your own model.
+## Usage
 
-## Layout
+```
+pixel-patrol GEOJSON --start DATE --end DATE [--analysis buildup|airfield]
+             [--sensitivity auto|normal|high] [--model classic|CHECKPOINT]
+             [--baseline ...] [--output DIR] [--credentials FILE] [--open] [-v]
+```
 
-| Path | Purpose |
+| Argument | Meaning |
 |---|---|
-| `src/pixel_patrol/data/aoi.py` | Parse and validate GeoJSON (Feature, FeatureCollection, Polygon) into a bbox and geometry |
-| `src/pixel_patrol/data/timeline.py` | Turn a lookback string into a `TimeWindow` and split it into before/after windows |
-| `src/pixel_patrol/data/openeo_client.py` | openEO auth, `load_collection`, SCL cloud masking, polygon clip, median composite, sync/batch download |
-| `src/pixel_patrol/models/base.py` | `ChangeModel` interface plus `SegmentationResult` and `Detection` |
-| `src/pixel_patrol/models/baseline.py` | Training-free NDVI/NDWI/NDBI classifier, so the pipeline runs today |
-| `src/pixel_patrol/models/tessera.py` | TESSERA v2 adapter: per-pixel embeddings, k-means segments, cosine change |
-| `src/pixel_patrol/models/_tessera_v2/` | Vendored TESSERA v2 student inference code (MIT) |
-| `src/pixel_patrol/data/stack.py` | netCDF to `ImageStack` (T,H,W,C): subsetting, composites, grid alignment, lon/lat |
-| `src/pixel_patrol/analysis/objects.py` | Aircraft-sized object detection (S1 + S2), parking positions, period comparison |
-| `src/pixel_patrol/report.py` | Figures and the self-contained HTML report |
-| `src/pixel_patrol/models/custom.py` | Loads your TorchScript segmentation model, runs tiled inference |
-| `src/pixel_patrol/analysis/change.py` | Class areas, transitions, change mask, new objects |
-| `src/pixel_patrol/analysis/summary.py` | Human-readable report |
-| `src/pixel_patrol/pipeline.py` | End-to-end orchestration |
-| `src/pixel_patrol/cli.py` | `pixel-patrol` CLI |
-| `src/pixel_patrol/web/` | Web UI and API (`pixel-patrol serve`), see above |
-| `configs/default.yaml` | Settings (env vars override, e.g. `OPENEO_CLIENT_ID`) |
+| `GEOJSON` | Area of interest: a Polygon, MultiPolygon, Feature or FeatureCollection in lon/lat |
+| `--start`, `--end` | `YYYY-MM-DD` or `YYYY-MM` (a month means its first day for `--start`, its last for `--end`) |
+| `--analysis` | `buildup` (default): month by month, did new structures or vehicles appear? `airfield`: aircraft-sized objects on hard surfaces |
+| `--sensitivity` | `normal`, `high` (weaker and smaller changes, more false alarms), or `auto` (default): normal, then rescan at high if nothing is found |
+| `--model` | Change detector: `classic` (default, no training needed) or a checkpoint from `pixel-patrol-train` |
+| `--baseline` | buildup: `previous_month` (default), `first_month` (cumulative) or `previous_year` (seasonal); airfield: `none` (default) or `previous_year` |
 
-## Plugging in a model
+Examples:
 
-Subclass `ChangeModel`, implement `segment(image (C,H,W), bands) -> SegmentationResult`, and
-optionally return `embeddings` so that `change_map` can score change using embedding distance
-(this is how Tessera embeddings are meant to be used). Register the model in `models/__init__.py`.
+```bash
+pixel-patrol site.geojson --start 2021-01 --end 2022-02 --open
+pixel-patrol site.geojson --start 2021-01 --end 2022-02 --baseline previous_year
+pixel-patrol site.geojson --start 2021-01 --end 2022-02 --model weights/sar_contrastive.pt
+pixel-patrol airbase.geojson --start 2024-09-01 --end 2024-11-30 --analysis airfield --baseline previous_year
+```
 
-## TESSERA
+Outputs go to `outputs/<aoi>/<run>/`: `report.html` (self-contained, opens offline),
+`result.json` (everything, machine-readable) and `summary.txt`. Downloads are cached in
+`outputs/<aoi>/raw/` and reused by later runs, so re-running with other options is fast.
 
-`--model tessera` (or `configs/tessera.yaml`) downloads the weights from Hugging Face
-(`geotessera/TESSERA-V-2.0-2B-M`) or uses `model.weights`. It runs on CPU: about 12 min per
-year of data for 16 km² on 8 threads; embeddings are cached. It describes the whole time series of
-each pixel, so it suits lasting land-use change, not short-lived objects such as parked aircraft.
+## How the analysis works
+
+### Build-up (`--analysis buildup`)
+
+1. **Download.** Sentinel-1 and Sentinel-2, one request per quarter, for the AOI **plus 300 m**
+   of surroundings (the radar filters need context; only change inside the AOI is reported).
+2. **Radar change per month.** Each month's passes are compared with the baseline by a
+   *change detector* (see [Machine learning](#machine-learning)). The classic detector takes
+   the per-pixel median backscatter (VV, VH) on matching orbit tracks, removes the overall
+   shift (snow, soil moisture) and patterns larger than about 300 m, and flags compact changes
+   above 4 dB (3 dB at high sensitivity).
+3. **Noise floor.** Each month's passes are split into odd and even halves. Nothing real
+   changes between them, so the largest "change" the detector finds there is what speckle and
+   weather alone produce. Only larger clusters count.
+4. **Zones.** Significant areas of all months are merged into numbered zones and followed
+   through time: first seen, strongest, last seen, still there at the end.
+5. **Optical check.** In the clearest Sentinel-2 scene of an active month, the zone's fine
+   texture (rows of vehicles, containers) is compared with a ring around it, and with the same
+   ratio before the zone became active, so snow, season and lighting cancel out.
+6. **Verdict.** A build-up is at least 2 consecutive months that are at least 2.5× the normal
+   month, add at least twice as much as disappeared, and reach at least 2 ha (capped at 10% of
+   the AOI for small areas). Month to month, a single such month also counts if the new area
+   does not disappear again. A result found only by the high-sensitivity rescan is labelled
+   **LOW-CONFIDENCE**.
+
+### Airfield (`--analysis airfield`)
+
+1. **Hard surfaces:** low vegetation (Sentinel-2) and dark radar return (Sentinel-1), limited
+   to the main airfield, with plane-sized holes filled.
+2. **Objects per date:** compact blobs far brighter than that day's apron in radar (metal
+   airframes are strong reflectors), or unlike both the apron and the pixel's usual look in
+   optical images (so runway paint is ignored).
+3. **Parking positions:** detections are grouped into spots with an occupancy (share of
+   dates with an object): `long-term` or `intermittent`.
+
+Limits: at 10 m per pixel this shows where something large and metallic appeared or is
+parked. It cannot count single vehicles or identify aircraft types.
+
+## Machine learning
+
+The analyses depend only on a small interface, `ChangeDetector`
+(`src/pixel_patrol/analysis/change.py`): given the radar passes of two periods, return
+per-pixel scores for more and less radar return. Thresholds, noise floor, zones, optical
+check and verdict work the same for any detector.
+
+`src/pixel_patrol/ml/` holds the learned detector and its training code. It is a SAR encoder
+trained with **contrastive learning**: two halves of one month's passes (same place, only
+speckle and weather differ) must map to the same per-pixel embedding. The change score
+between two periods is the embedding distance.
+
+```bash
+pixel-patrol-train --data outputs --output weights/sar_contrastive.pt -v   # uses cached downloads
+pixel-patrol site.geojson --start 2021-01 --end 2022-02 --model weights/sar_contrastive.pt
+```
+
+Design notes and next steps are in [docs/machine-learning.md](docs/machine-learning.md).
+
+## Web UI
+
+```bash
+pip install -e ".[web]"
+pixel-patrol-web --open          # http://127.0.0.1:8000
+pixel-patrol-web --fake          # no openEO: placeholder reports, for UI work and tests
+```
+
+Draw or upload an area, pick dates, and run the build-up or airfield analysis. Jobs run one at
+a time in the background; the Runs and Reports tabs show logs and reports. See
+`src/pixel_patrol/web/` (FastAPI backend, plain ES modules, vendored Leaflet).
 
 ## Credentials
 
-Interactive use: `pixel-patrol login` (device flow; the token is cached by the openEO client).
-Headless use: `--credentials file` (lines `client id: ...` / `client secret: ...`), or
-`OPENEO_CLIENT_ID` / `OPENEO_CLIENT_SECRET` / `OPENEO_CREDENTIALS_FILE` (see `.env.example`).
+- Interactive (default): follow the login link printed on the first run.
+- Non-interactive: `--credentials FILE` with lines `client id: ...` and `client secret: ...`,
+  or the environment variables `OPENEO_CLIENT_ID`, `OPENEO_CLIENT_SECRET`,
+  `OPENEO_CREDENTIALS_FILE` (see `.env.example`).
 
-## Site comparison (`compare`)
+## Project layout
 
-For sites that are not airfields (garrisons, depots, ports):
+| Path | Contents |
+|---|---|
+| `src/pixel_patrol/cli.py` | The `pixel-patrol` command |
+| `src/pixel_patrol/pipeline.py` | One run: requests, downloads, analysis, report |
+| `src/pixel_patrol/settings.py` | openEO connection and credentials |
+| `src/pixel_patrol/data/` | AOI, time windows, Sentinel downloads with cache, `ImageStack` |
+| `src/pixel_patrol/analysis/` | Change detection interface, radar and optical helpers, build-up, verdict, airfield |
+| `src/pixel_patrol/ml/` | Contrastive SAR encoder, training data, loss, checkpoints, `pixel-patrol-train` |
+| `src/pixel_patrol/report/` | Figures, locator map and the HTML reports |
+| `src/pixel_patrol/web/` | Web UI and JSON API (`pixel-patrol-web`) |
+| `tests/` | Unit tests on synthetic data, end-to-end pipeline tests, web and browser tests |
+| `docs/` | Design notes |
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). In short:
 
 ```bash
-pixel-patrol compare aoi.geojson -p 2020-02 -p 2021-02 -p 2022-02 --credentials ~/openeo.cred --open
+pip install -e ".[dev,ml,web]" && pre-commit install
+ruff check src tests && ruff format --check src tests && mypy   # PEP 8, PEP 257, PEP 484
+pytest                                                          # unit, pipeline and API tests
+pytest -m e2e                                                   # browser tests (needs the e2e extra)
 ```
-
-- **Radar:** each period gets a median per pixel (VV, VH). Between consecutive periods (and first vs last), the app removes the overall shift from snow or soil moisture and any pattern larger than about 300 m. It then reports compact areas that changed by more than 4 dB.
-- **Noise floor:** each period's passes are split into odd and even halves. Nothing real changes between those halves, so the largest "change" found there sets the significance threshold. A 150 m border is excluded.
-- **Optical:** the clearest Sentinel-2 scene per period, ignoring the scene-cloud filter and keeping snow.
-
-## Build-up check (`buildup`)
-
-```bash
-pixel-patrol buildup aoi.geojson --from 2021-01 --to 2022-02 --credentials ~/openeo.cred --open
-```
-
-This checks month by month whether new metal or structures are appearing, and whether optical images confirm it.
-- `--baseline` picks what each month is compared with, using the per-pixel median radar return (VV/VH):
-  - `previous_month` (default): month after month. `--from` is the baseline, then Jan→Feb, Feb→Mar, and so on.
-    Each bar shows what changed during that month. Abrupt arrivals stand out, but slow change of less than 4 dB per month does not.
-  - `first_month`: each month vs. `--from`, i.e. cumulative change. Use this for slow build-ups and to see whether something stays.
-  - `previous_year`: each month vs. the same month a year earlier. Snow, crops and soil moisture largely cancel.
-- The overall shift and patterns larger than about 300 m are removed. Compact increases of more than 4 dB that are larger than the month's noise floor count as new radar-bright area.
-- Imagery is downloaded for the AOI **plus 300 m** of surroundings, because the filters need context. Without it the
-  150 m edge of the polygon (or all of a small AOI) can't be analysed. Only change inside the AOI is counted. The cache
-  files are named `<aoi>_ctx300_*`.
-- All significant areas are merged into numbered **zones**, which are followed month by month (first seen, peak, last seen, still there at the end).
-- **Optical check:** in the clearest Sentinel-2 scene of the month (snow kept), the zone's fine-grained texture is measured relative to a ring around it. It's then compared with the same ratio in scenes from the 12 months before the zone became active. Rows of vehicles or containers increase texture; snow, season and lighting cancel out.
-- **Fallback (on by default, `--no-fallback` to disable):** if the normal scan finds nothing, the area is rescanned
-  with high sensitivity: 3 dB instead of 4 dB, clusters of 0.1 ha or more instead of 0.3 ha, and noise floor measured
-  within 100 m of the AOI instead of across the whole download. With the `previous_month` baseline it then also runs a
-  cumulative scan against the first month, since slow change never crosses the monthly threshold. A fallback result is
-  labelled **LOW-CONFIDENCE** (amber in the report), and the report lists which scans ran. Change maps are cached
-  between scans, so the fallback costs little extra time.
-- **Verdict:** build-up means at least 2 consecutive months that are at least 2.5× the normal background month, have at least twice as much new as removed area, and reach at least 2 ha (capped at 10% of the AOI for small areas). With `previous_month`, a single such month also counts if the added area isn't removed again later.
-- Downloads are one request per quarter (radar and optical), in parallel and cached. Yelnya, 2020 to Q1 2022, took about 10 minutes the first time and runs in about 1.5 minutes from cache.

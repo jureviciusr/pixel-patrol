@@ -1,168 +1,197 @@
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date
 
 import numpy as np
 import pytest
 
-from pixel_patrol.analysis import buildup as bu
+from pixel_patrol.analysis import buildup
+from pixel_patrol.analysis.change import ChangeMap, RadarDifferenceDetector
 from pixel_patrol.data.stack import ImageStack
-from pixel_patrol.pipeline import quarters_covering
+from pixel_patrol.data.timeline import month_windows
+from tests.synthetic import every, radar_stack, step
 
 H = W = 70
-
-
-def _s1(seed=0, objects=None):
-    """2020-01..2021-06 every 5 days. objects: [(first_day, last_day, rows, cols)] at +9 dB.
-    Default: equipment (2.6 ha) parked Mar..May 2021."""
-    rng = np.random.default_rng(seed)
-    dates = [date(2020, 1, 1) + timedelta(days=5 * i) for i in range(110)]
-    db = -15 + rng.normal(0, 2.0, (len(dates), H, W))
-    objects = objects or [(date(2021, 3, 1), date(2021, 5, 31), slice(27, 43), slice(27, 43))]
-    for t, d in enumerate(dates):
-        for a, b, rows, cols in objects:
-            if a <= d <= b:
-                db[t, rows, cols] += 9
-    vv = 10 ** (db / 10)
-    return ImageStack(np.stack([vv, vv / 5], -1).astype(np.float32), dates, ["VV", "VH"],
-                      np.arange(W) * 10.0, -np.arange(H) * 10.0, None)
-
-
-def test_buildup_detected_and_timed():
-    months = bu.month_windows("2021-01", "2021-06")
-    res = bu.analyse(_s1(), None, months, lambda r, c: (0.0, 0.0), baseline="previous_year")
-    assert res.verdict["buildup"]
-    assert res.verdict["buildup_months"] == ["2021-03", "2021-04", "2021-05"]
-    z = next(r for r in res.zone_rows if r["kind"] == "more")
-    assert z["first"] == "Mar 2021" and z["last"] == "May 2021" and not z["still_there_at_end"]
-
-
-def test_quarters_covering():
-    q = quarters_covering(date(2020, 2, 1), date(2020, 8, 1))
-    assert [w.start.month for w in q] == [1, 4, 7] and q[-1].end == date(2020, 9, 30)
-
-
-LL = lambda r, c: (0.0, 0.0)
 END = date(2021, 6, 30)
+MONTHS = month_windows(date(2021, 1, 1), END)
+CLASSIC = RadarDifferenceDetector()
+
+
+def two_years(objects=None, seed=0) -> ImageStack:
+    """2020-01..2021-06 every 5 days; default: equipment (2.6 ha, +9 dB) Mar..May 2021."""
+    effects = objects or [
+        (step(date(2021, 3, 1), 9.0, date(2021, 5, 31)), slice(27, 43), slice(27, 43))
+    ]
+    return radar_stack(every(5, date(2020, 1, 1), 110), (H, W), effects, seed=seed)
+
+
+def half_year(effect, seed=3) -> ImageStack:
+    """2021-01..2021-06 every 3 days; ``effect(date)`` dB on a 1 ha box."""
+    return radar_stack(
+        every(3, date(2021, 1, 1), 60), (H, W), [(effect, slice(30, 40), slice(30, 40))], seed=seed
+    )
+
+
+def aoi_region() -> np.ndarray:
+    region = np.zeros((H, W), bool)
+    region[20:50, 20:50] = True
+    return region
 
 
 def test_reference_windows():
-    m = bu.month_windows("2021-01", "2021-03")
-    assert bu.reference_windows(m, "previous_month") == [None, m[0], m[1]]
-    assert bu.reference_windows(m, "first_month") == [None, m[0], m[0]]
-    assert bu.reference_windows(m, "previous_year")[0].start == date(2020, 1, 1)
-    assert bu.data_start(m, "previous_month") == date(2021, 1, 1)
+    months = MONTHS[:3]
+    assert buildup.reference_windows(months, "previous_month") == [None, months[0], months[1]]
+    assert buildup.reference_windows(months, "first_month") == [None, months[0], months[0]]
+    assert buildup.reference_windows(months, "previous_year")[0].start == date(2020, 1, 1)
+    assert buildup.data_start(months, "previous_month") == date(2021, 1, 1)
+
+
+def test_buildup_detected_and_timed():
+    result = buildup.analyse(two_years(), None, MONTHS, CLASSIC, baseline="previous_year")
+    verdict = result.verdict
+    assert verdict.buildup
+    assert verdict.buildup_months == [date(2021, 3, 1), date(2021, 4, 1), date(2021, 5, 1)]
+    zone = next(z for z in result.zones if z.kind == "more")
+    assert (zone.first, zone.last) == (date(2021, 3, 1), date(2021, 5, 1))
+    assert zone.still_there_at_end is False
 
 
 def test_month_to_month_gradual_buildup():
-    """More equipment arrives every month Mar..May: each month adds new area vs. the previous."""
-    objs = [(date(2021, 3, 1), END, slice(16, 34), slice(16, 34)),  # 3.2 ha each, inside the
-            (date(2021, 4, 1), END, slice(16, 34), slice(36, 54)),  # 150 m filter border
-            (date(2021, 5, 1), END, slice(36, 54), slice(16, 34))]
-    res = bu.analyse(_s1(objects=objs), None, bu.month_windows("2021-01", "2021-06"), LL)
-    assert res.sar[0].get("baseline")
-    assert [x["new_ha"] > 2 for x in res.sar[1:]] == [False, True, True, True, False]
-    assert res.verdict["buildup"] and res.verdict["buildup_months"] == ["2021-03", "2021-04", "2021-05"]
+    """More equipment arrives every month Mar..May: each month adds new area."""
+    objects = [
+        (step(date(2021, 3, 1), 9.0), slice(16, 34), slice(16, 34)),  # 3.2 ha each, inside
+        (step(date(2021, 4, 1), 9.0), slice(16, 34), slice(36, 54)),  # the 150 m border
+        (step(date(2021, 5, 1), 9.0), slice(36, 54), slice(16, 34)),
+    ]
+    result = buildup.analyse(two_years(objects), None, MONTHS, CLASSIC)
+    assert result.month_changes[0].is_baseline
+    assert [(c.new_ha or 0) > 2 for c in result.month_changes[1:]] == [
+        False,
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert result.verdict.buildup_months == [date(2021, 3, 1), date(2021, 4, 1), date(2021, 5, 1)]
 
 
 def test_month_to_month_arrival_that_stays():
-    objs = [(date(2021, 3, 1), END, slice(27, 43), slice(27, 43))]
-    res = bu.analyse(_s1(objects=objs), None, bu.month_windows("2021-01", "2021-06"), LL)
-    assert res.verdict["buildup"] and res.verdict["buildup_months"] == ["2021-03"]
+    objects = [(step(date(2021, 3, 1), 9.0), slice(27, 43), slice(27, 43))]
+    result = buildup.analyse(two_years(objects), None, MONTHS, CLASSIC)
+    assert result.verdict.buildup and result.verdict.buildup_months == [date(2021, 3, 1)]
 
 
 def test_month_to_month_visit_is_not_buildup():
-    """Appears in March, gone in April: reversed the next month -> no build-up."""
-    objs = [(date(2021, 3, 1), date(2021, 3, 31), slice(27, 43), slice(27, 43))]
-    res = bu.analyse(_s1(objects=objs), None, bu.month_windows("2021-01", "2021-06"), LL)
-    assert res.sar[2]["new_ha"] > 2 and res.sar[3]["removed_ha"] > 2
-    assert not res.verdict["buildup"]
+    """Appears in March, gone in April: reversed the next month, so no build-up."""
+    objects = [(step(date(2021, 3, 1), 9.0, date(2021, 3, 31)), slice(27, 43), slice(27, 43))]
+    result = buildup.analyse(two_years(objects), None, MONTHS, CLASSIC)
+    assert result.month_changes[2].new_ha > 2 and result.month_changes[3].removed_ha > 2
+    assert not result.verdict.buildup
 
 
 def test_first_month_baseline_is_cumulative():
-    res = bu.analyse(_s1(), None, bu.month_windows("2021-01", "2021-06"), LL, baseline="first_month")
-    assert [round(x["new_ha"] or 0) > 2 for x in res.sar] == [False, False, True, True, True, False]
+    result = buildup.analyse(two_years(), None, MONTHS, CLASSIC, baseline="first_month")
+    assert [(c.new_ha or 0) > 2 for c in result.month_changes] == [
+        False,
+        False,
+        True,
+        True,
+        True,
+        False,
+    ]
 
 
 def test_region_restricts_reporting_and_small_aoi_works():
-    """Object in a small AOI (2.6 ha inside a 4.4 ha AOI) surrounded by context data."""
+    """A 2.6 ha object in a 4.4 ha AOI, with another object outside the AOI."""
     region = np.zeros((H, W), bool)
     region[25:46, 25:46] = True
-    res = bu.analyse(_s1(objects=[(date(2021, 3, 1), END, slice(27, 43), slice(27, 43)),
-                                  (date(2021, 3, 1), END, slice(2, 18), slice(50, 66))]),  # outside
-                     None, bu.month_windows("2021-01", "2021-06"), LL, region=region)
-    assert 2.0 < res.sar[2]["new_ha"] <= region.sum() * 0.01
-    assert res.verdict["buildup"]
-    zone = next(r for r in res.zone_rows if r["kind"] == "more")
-    assert zone["_mask"][region].sum() == zone["_mask"].sum()  # nothing reported outside the AOI
-
-
-def test_aoi_buffer_and_raster_mask():
-    from pixel_patrol.data.aoi import load_aoi
-
-    aoi = load_aoi({"type": "Polygon", "coordinates": [[[21.120, 55.540], [21.122, 55.540],
-                                                         [21.122, 55.542], [21.120, 55.542], [21.120, 55.540]]]})
-    big = aoi.buffered(300)
-    assert big.name == "aoi_ctx300" and big.geometry.contains(aoi.geometry)
-    w, s, e, n = big.geometry.bounds
-    assert 0.005 < (n - s) - 0.002 < 0.006  # 2 x 300 m of latitude ~ 0.0054 deg
-    xs, ys = np.linspace(w, e, 60), np.linspace(n, s, 60)
-    m = aoi.raster_mask(xs, ys, "EPSG:4326")
-    assert m.shape == (60, 60) and 0 < m.sum() < 60 * 60 / 4
-
-
-def _s1_custom(effect, seed=3):
-    """2021-01..2021-06 every 3 days; effect(date) -> dB added to rows/cols 30:40 (1 ha)."""
-    rng = np.random.default_rng(seed)
-    dates = [date(2021, 1, 1) + timedelta(days=3 * i) for i in range(60)]
-    db = -15 + rng.normal(0, 2.0, (len(dates), H, W))
-    for t, d in enumerate(dates):
-        db[t, 30:40, 30:40] += effect(d)
-    vv = 10 ** (db / 10)
-    return ImageStack(np.stack([vv, vv / 5], -1).astype(np.float32), dates, ["VV", "VH"],
-                      np.arange(W) * 10.0, -np.arange(H) * 10.0, None)
-
-
-def _region():
-    r = np.zeros((H, W), bool)
-    r[20:50, 20:50] = True
-    return r
-
-
-MONTHS = bu.month_windows("2021-01", "2021-06")
+    objects = [
+        (step(date(2021, 3, 1), 9.0), slice(27, 43), slice(27, 43)),
+        (step(date(2021, 3, 1), 9.0), slice(2, 18), slice(50, 66)),  # outside the AOI
+    ]
+    result = buildup.analyse(two_years(objects), None, MONTHS, CLASSIC, region=region)
+    assert 2.0 < result.month_changes[2].new_ha <= region.sum() * 0.01
+    assert result.verdict.buildup
+    zone = next(z for z in result.zones if z.kind == "more")
+    assert zone.mask[region].sum() == zone.mask.sum()  # nothing reported outside the AOI
 
 
 def test_fallback_not_needed_when_normal_scan_finds_something():
-    s1 = _s1_custom(lambda d: 9.0 if d >= date(2021, 3, 1) else 0.0)
-    res, scans = bu.analyse_with_fallback(s1, None, MONTHS, LL, region=_region())
-    assert [s["sensitivity"] for s in scans] == ["normal"] and not res.verdict.get("fallback")
+    s1 = half_year(step(date(2021, 3, 1), 9.0))
+    result = buildup.analyse_with_fallback(s1, None, MONTHS, CLASSIC, region=aoi_region())
+    assert [s.sensitivity for s in result.scans] == ["normal"]
+    assert not result.verdict.low_confidence
 
 
 def test_fallback_finds_weak_change():
     """+3.5 dB on 1 ha from March: below the normal 4 dB threshold."""
-    s1 = _s1_custom(lambda d: 3.5 if d >= date(2021, 3, 1) else 0.0)
-    res, scans = bu.analyse_with_fallback(s1, None, MONTHS, LL, region=_region())
-    assert not scans[0]["found"] and scans[-1]["found"] and scans[-1]["sensitivity"] == "high"
-    assert res.verdict["fallback"] and res.verdict["headline"].startswith("LOW-CONFIDENCE")
+    s1 = half_year(step(date(2021, 3, 1), 3.5))
+    result = buildup.analyse_with_fallback(s1, None, MONTHS, CLASSIC, region=aoi_region())
+    assert not result.scans[0].found and result.scans[-1].found
+    assert result.scans[-1].sensitivity == "high"
+    assert result.verdict.low_confidence and result.verdict.headline.startswith("LOW-CONFIDENCE")
 
 
 def test_fallback_cumulative_finds_slow_change():
-    """+1.2 dB per month: never 3 dB month-to-month, ~6 dB by June vs. January."""
-    s1 = _s1_custom(lambda d: 1.2 * (d.month - 1))
-    res, scans = bu.analyse_with_fallback(s1, None, MONTHS, LL, region=_region())
-    assert [(s["baseline"], s["found"]) for s in scans] == [
-        ("previous_month", False), ("previous_month", False), ("first_month", True)]
-    assert res.baseline == "first_month" and res.verdict["fallback"]
+    """+1.2 dB per month: never 3 dB month to month, but about 6 dB by June."""
+    s1 = half_year(lambda day: 1.2 * (day.month - 1))
+    result = buildup.analyse_with_fallback(s1, None, MONTHS, CLASSIC, region=aoi_region())
+    assert [(s.baseline, s.found) for s in result.scans] == [
+        ("previous_month", False),
+        ("previous_month", False),
+        ("first_month", True),
+    ]
+    assert result.baseline == "first_month" and result.verdict.low_confidence
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3, 4])
 def test_fallback_stays_quiet_on_pure_noise(seed):
     """No false alarms from speckle alone, even at high sensitivity."""
-    res, scans = bu.analyse_with_fallback(_s1_custom(lambda d: 0.0, seed=seed), None, MONTHS, LL,
-                                          region=_region())
-    assert len(scans) == 3 and not any(s["found"] for s in scans)
-    assert not res.verdict.get("fallback")
+    s1 = half_year(lambda day: 0.0, seed=seed)
+    result = buildup.analyse_with_fallback(s1, None, MONTHS, CLASSIC, region=aoi_region())
+    assert len(result.scans) == 3 and not any(s.found for s in result.scans)
+    assert not result.verdict.low_confidence
+    assert "nothing found either" in result.verdict.lines[-1]
 
 
-def test_no_fallback_option():
-    s1 = _s1_custom(lambda d: 3.5 if d >= date(2021, 3, 1) else 0.0)
-    _res, scans = bu.analyse_with_fallback(s1, None, MONTHS, LL, region=_region(), fallback=False)
-    assert len(scans) == 1
+def test_fixed_sensitivity_runs_one_scan():
+    s1 = half_year(step(date(2021, 3, 1), 3.5))
+    normal = buildup.analyse_with_fallback(
+        s1, None, MONTHS, CLASSIC, region=aoi_region(), scan="normal"
+    )
+    assert len(normal.scans) == 1 and not normal.found_activity
+    high = buildup.analyse_with_fallback(
+        s1, None, MONTHS, CLASSIC, region=aoi_region(), scan="high"
+    )
+    assert len(high.scans) == 1 and high.found_activity and not high.verdict.low_confidence
+
+
+@dataclass(frozen=True)
+class OracleDetector:
+    """A stand-in for a learned model: reports a known box as changed from April on.
+
+    Shows the plug-in contract: anything with these attributes and methods can drive the
+    build-up analysis, including the noise floor (here: no change between half-months).
+    """
+
+    name: str = "oracle"
+    unit: str = "score"
+    border_px: int = 5
+
+    def threshold(self, sensitivity):
+        return 0.5
+
+    def compare(self, before, after, valid):
+        score = np.zeros(after.shape)
+        if after.dates[0] >= date(2021, 4, 1) > before.dates[-1]:
+            score[30:45, 30:45] = 1.0
+        zeros = np.zeros(after.shape)
+        return ChangeMap(increase=score * valid, decrease=zeros, vv_db=zeros, vh_db=score * 5)
+
+
+def test_any_detector_can_be_plugged_in():
+    s1 = half_year(lambda day: 0.0)
+    result = buildup.analyse_with_fallback(s1, None, MONTHS, OracleDetector(), scan="normal")
+    assert result.detector == "oracle"
+    assert [c.new_ha for c in result.month_changes[1:]] == [0.0, 0.0, 2.25, 0.0, 0.0]
+    assert result.verdict.buildup_months == [date(2021, 4, 1)]
+    assert result.zones[0].first == date(2021, 4, 1)

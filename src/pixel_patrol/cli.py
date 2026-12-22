@@ -1,272 +1,163 @@
-"""Command-line interface."""
+r"""The ``pixel-patrol`` command.
+
+Examples::
+
+    # Month by month: did new structures or vehicles appear? (Sentinel-1 + Sentinel-2)
+    pixel-patrol area.geojson --start 2021-01 --end 2022-02
+
+    # Same, more sensitive, with a trained contrastive model
+    pixel-patrol area.geojson --start 2021-01 --end 2022-02 --sensitivity high \
+        --model weights/sar_contrastive.pt
+
+    # Aircraft on an airfield, compared with the same period a year earlier
+    pixel-patrol airfield.geojson --start 2024-09-01 --end 2024-11-30 \
+        --analysis airfield --baseline previous_year
+
+The first run opens an openEO login link (Copernicus Data Space account); the token is
+then cached. For non-interactive use see :mod:`pixel_patrol.settings`.
+"""
 
 from __future__ import annotations
 
+import argparse
 import logging
-import os
+import sys
+import webbrowser
+from collections.abc import Sequence
+from datetime import date
 from pathlib import Path
+from typing import cast
 
-import typer
-from rich.console import Console
+from pixel_patrol import __version__
+from pixel_patrol.analysis.buildup import BASELINES, Baseline
+from pixel_patrol.analysis.change import CLASSIC
+from pixel_patrol.data.aoi import load_aoi
+from pixel_patrol.data.timeline import TimeWindow, parse_date
+from pixel_patrol.pipeline import AirfieldRequest, BuildupRequest, run
+from pixel_patrol.settings import OpenEOSettings, Settings
 
-from pixel_patrol.config import Settings
-
-app = typer.Typer(help="Sentinel-2 change detection for a GeoJSON area.", no_args_is_help=True)
-console = Console()
-
-
-def _settings(config: Path | None, credentials: Path | None) -> Settings:
-    s = Settings.load(config)
-    if credentials:
-        s.openeo.apply_credentials_file(credentials)
-        s.openeo.auth_method = "client_credentials"
-    return s
+ANALYSES = ("buildup", "airfield")
+AIRFIELD_BASELINES = ("none", "previous_year")
+SENSITIVITIES = ("auto", "normal", "high")
 
 
-@app.command()
-def analyze(
-    geojson: Path = typer.Argument(..., exists=True, help="AOI polygon (GeoJSON file)"),
-    since: str = typer.Option("last month", "--since", "-s",
-                              help="'last week|month|year', '10d', '6m', or 'YYYY-MM-DD..YYYY-MM-DD'"),
-    config: Path | None = typer.Option(None, "--config", "-c", help="YAML settings file"),
-    model: str | None = typer.Option(None, help="baseline | tessera | custom"),
-    weights: Path | None = typer.Option(None, help="Model checkpoint"),
-    max_cloud: float | None = typer.Option(None, help="Max scene cloud cover %"),
-    output: Path | None = typer.Option(None, "--output", "-o"),
-    credentials: Path | None = typer.Option(
-        None, "--credentials", help="File with 'client id:' / 'client secret:' lines"),
-    comparison: str | None = typer.Option(None, help="auto | split | year_over_year"),
-    verbose: bool = typer.Option(False, "-v"),
-):
-    """Fetch imagery, segment, and summarize what changed."""
-    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING)
-    from pixel_patrol.pipeline import run
-
-    s = _settings(config, credentials)
-    if comparison:
-        s.comparison = comparison
-    if model:
-        s.model.name = model
-    if weights:
-        s.model.weights = weights
-    if max_cloud is not None:
-        s.openeo.max_cloud_cover = max_cloud
-    if output:
-        s.output_dir = output
-
-    with console.status("Fetching Sentinel-2 and analysing..."):
-        result = run(geojson, since, s)
-    console.print(result["summary"], markup=False, highlight=False)
-    console.print(f"\n[dim]Saved to {s.output_dir}/{result['aoi']}/[/dim]")
-
-
-@app.command()
-def patrol(
-    geojson: Path = typer.Argument(..., exists=True, help="AOI polygon (GeoJSON file)"),
-    since: str = typer.Option("last 3 months", "--since", "-s",
-                              help="'last 3 months', '6w', '1y', 'YYYY-MM-DD..YYYY-MM-DD'"),
-    reference: str | None = typer.Option(
-        None, "--reference", "-r",
-        help="Compare with: a year ('2021' = same calendar period), '1y', or a date range"),
-    config: Path | None = typer.Option(None, "--config", "-c"),
-    credentials: Path | None = typer.Option(None, "--credentials"),
-    model: str | None = typer.Option(None, help="land-change model: baseline | tessera"),
-    no_s1: bool = typer.Option(False, "--no-s1", help="Skip Sentinel-1 radar"),
-    open_report: bool = typer.Option(False, "--open", help="Open the report in a browser"),
-    verbose: bool = typer.Option(False, "-v"),
-):
-    """Find large objects (e.g. parked aircraft) on hard surfaces and report what changed."""
-    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    from pixel_patrol.pipeline import patrol as run_patrol
-
-    s = _settings(config, credentials)
-    if model:
-        s.model.name = model
-    with console.status("Fetching Sentinel-1/2 and analysing..."):
-        result = run_patrol(geojson, since, reference, s, use_s1=not no_s1)
-    console.print(result["summary"], markup=False, highlight=False)
-    console.print(f"\n[bold]Report:[/bold] {result['report']}")
-    if open_report:
-        import webbrowser
-
-        webbrowser.open(Path(result["report"]).resolve().as_uri())
-
-
-@app.command()
-def compare(
-    geojson: Path = typer.Argument(..., exists=True, help="AOI polygon (GeoJSON file)"),
-    period: list[str] = typer.Option(..., "--period", "-p",
-                                     help="Repeat: 2020-02 (month), 2021 (year) or a date range"),
-    config: Path | None = typer.Option(None, "--config", "-c"),
-    credentials: Path | None = typer.Option(None, "--credentials"),
-    open_report: bool = typer.Option(False, "--open"),
-    verbose: bool = typer.Option(False, "-v"),
-):
-    """Compare several periods of any site (garrison, depot, port...) with radar + optical."""
-    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    from pixel_patrol.pipeline import compare_site
-
-    s = _settings(config, credentials)
-    with console.status("Fetching and comparing periods..."):
-        result = compare_site(geojson, period, s)
-    console.print(result["summary"], markup=False, highlight=False)
-    console.print(f"\n[bold]Report:[/bold] {result['report']}")
-    if open_report:
-        import webbrowser
-
-        webbrowser.open(Path(result["report"]).resolve().as_uri())
-
-
-@app.command(name="buildup")
-def buildup_cmd(
-    geojson: Path = typer.Argument(..., exists=True, help="AOI polygon (GeoJSON file)"),
-    start: str = typer.Option(..., "--from", help="First month, e.g. 2021-01"),
-    end: str = typer.Option(..., "--to", help="Last month, e.g. 2022-02"),
-    baseline: str = typer.Option(
-        "previous_month", "--baseline", "-b",
-        help="previous_month (month after month) | first_month (vs. --from) | previous_year"),
-    no_fallback: bool = typer.Option(False, "--no-fallback",
-                                     help="Don't rescan with high sensitivity when nothing is found"),
-    config: Path | None = typer.Option(None, "--config", "-c"),
-    credentials: Path | None = typer.Option(None, "--credentials"),
-    open_report: bool = typer.Option(False, "--open"),
-    verbose: bool = typer.Option(False, "-v"),
-):
-    """Month by month: does radar show new metal/structures? Optical confirms."""
-    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    from pixel_patrol.pipeline import buildup
-
-    s = _settings(config, credentials)
-    with console.status("Fetching and analysing month by month..."):
-        result = buildup(geojson, start, end, s, baseline=baseline, fallback=not no_fallback)
-    console.print(result["summary"], markup=False, highlight=False)
-    console.print(f"\n[bold]Report:[/bold] {result['report']}")
-    if open_report:
-        import webbrowser
-
-        webbrowser.open(Path(result["report"]).resolve().as_uri())
-
-
-@app.command()
-def view(
-    path: Path = typer.Argument(Path("outputs"), help="Output dir or a report.html"),
-    port: int = typer.Option(8765, help="Local port"),
-):
-    """Serve reports locally and open them in the browser (index of all runs)."""
-    import functools
-    import http.server
-    import webbrowser
-
-    root = path.parent if path.is_file() else path
-    target = path.name if path.is_file() else _write_index(root)
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(root))
-    with http.server.ThreadingHTTPServer(("127.0.0.1", port), handler) as srv:
-        url = f"http://127.0.0.1:{port}/{target}"
-        console.print(f"Serving {root} at [bold]{url}[/bold] (Ctrl+C to stop)")
-        webbrowser.open(url)
-        try:
-            srv.serve_forever()
-        except KeyboardInterrupt:
-            pass
-
-
-def _write_index(root: Path) -> str:
-    import html
-
-    reports = sorted(root.rglob("report.html"), key=lambda p: p.stat().st_mtime, reverse=True)
-    items = "".join(
-        f'<li><a href="{html.escape(str(p.relative_to(root)))}">{html.escape(str(p.parent.relative_to(root)))}</a></li>'
-        for p in reports) or "<li>No reports yet. Run <code>pixel-patrol patrol</code>.</li>"
-    (root / "index.html").write_text(
-        f"<!doctype html><meta charset=utf-8><title>pixel-patrol reports</title>"
-        f"<style>:root{{color-scheme:dark}} body{{font-family:system-ui;max-width:900px;margin:2em auto;"
-        f"background:#0f1115;color:#e6e6e6}} a{{color:#8ab4f8}} a:visited{{color:#c58af9}}</style><body>"
-        f"<h1>pixel-patrol reports</h1><ul>{items}</ul></body>")
-    return "index.html"
-
-
-@app.command()
-def serve(
-    host: str = typer.Option("127.0.0.1", help="Bind address (0.0.0.0 to expose on the network)"),
-    port: int = typer.Option(8000, help="Port"),
-    config: Path | None = typer.Option(None, "--config", "-c"),
-    credentials: Path | None = typer.Option(
-        None, "--credentials",
-        help="openEO client-credentials file. Default: $OPENEO_CREDENTIALS_FILE, else ~/openeo.cred if it exists"),
-    output: Path | None = typer.Option(None, "--output", "-o", help="Output dir (default: outputs)"),
-    fake: bool = typer.Option(False, "--fake", help="Don't call openEO; produce placeholder reports "
-                              "(UI development and automated QA)"),
-    max_area: float = typer.Option(250.0, help="Largest AOI accepted, km²"),
-    open_browser: bool = typer.Option(False, "--open", help="Open the UI in a browser"),
-):
-    """Web UI: draw an area on a map, choose dates, run analyses, browse reports."""
+def _start_date(text: str) -> date:
     try:
-        import uvicorn
-
-        from pixel_patrol.web.app import create_app
-    except ImportError as e:
-        raise typer.BadParameter(f"{e.name} missing; install with: pip install -e '.[web]'") from e
-
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    # A server can't do the interactive device login, so prefer client credentials when available.
-    # TODO: replace with per-user credentials entered in the UI.
-    default_cred = Path("~/openeo.cred").expanduser()
-    if credentials is None and not os.getenv("OPENEO_CREDENTIALS_FILE") and default_cred.exists():
-        credentials = default_cred
-    s = _settings(config, credentials)
-    o = s.openeo
-    auth = (f"client credentials ({o.credentials_file or 'env vars'})"
-            if o.auth_method == "client_credentials" else "interactive OIDC (cached token from `pixel-patrol login`)")
-    if not fake:
-        console.print(f"openEO auth: [bold]{auth}[/bold]")
-    if output:
-        s.output_dir = output
-    url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}/"
-    console.print(f"pixel-patrol UI at [bold]{url}[/bold]" + (" [yellow](fake runner)[/yellow]" if fake else ""))
-    if open_browser:
-        import threading
-        import webbrowser
-
-        threading.Timer(1.0, webbrowser.open, (url,)).start()
-    uvicorn.run(create_app(s, runner="fake" if fake else "pipeline", max_area_km2=max_area,
-                           auth_label="none (fake runner)" if fake else auth),
-                host=host, port=port, log_level="warning")
+        return parse_date(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
-@app.command()
-def fetch(
-    geojson: Path = typer.Argument(..., exists=True),
-    since: str = typer.Option("last month", "--since", "-s"),
-    config: Path | None = typer.Option(None, "--config", "-c"),
-    credentials: Path | None = typer.Option(None, "--credentials"),
-    composite: bool = typer.Option(False, help="Median composite instead of full time series"),
-):
-    """Only download Sentinel-2 data (e.g. to build a training set)."""
-    from pixel_patrol.data.aoi import load_aoi
-    from pixel_patrol.data.openeo_client import Sentinel2Client
-    from pixel_patrol.data.timeline import parse_lookback
-
-    s = _settings(config, credentials)
-    aoi, window = load_aoi(geojson), parse_lookback(since)
-    client = Sentinel2Client(s.openeo)
-    out = Path(s.output_dir) / aoi.name / "raw"
-    fn = client.fetch_composite if composite else client.fetch_time_series
-    ds = fn(aoi, window, s.bands, out)
-    console.print(ds)
+def _end_date(text: str) -> date:
+    try:
+        return parse_date(text, period_end=True)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
-@app.command()
-def login(config: Path | None = typer.Option(None, "--config", "-c"),
-          credentials: Path | None = typer.Option(None, "--credentials")):
-    """Authenticate with openEO once (token is cached) or test client credentials."""
-    from pixel_patrol.data.openeo_client import Sentinel2Client
+def build_parser() -> argparse.ArgumentParser:
+    """Command-line options of ``pixel-patrol``."""
+    parser = argparse.ArgumentParser(
+        prog="pixel-patrol",
+        description="Find new structures, vehicles or aircraft in an area with Sentinel-1 "
+        "radar and Sentinel-2 optical imagery.",
+        epilog="Dates are YYYY-MM-DD or YYYY-MM (a month means its first day for --start "
+        "and its last day for --end).",
+    )
+    parser.add_argument("geojson", type=Path, help="area of interest (GeoJSON polygon)")
+    parser.add_argument("--start", type=_start_date, required=True, help="first date or month")
+    parser.add_argument("--end", type=_end_date, required=True, help="last date or month")
+    parser.add_argument(
+        "--analysis",
+        choices=ANALYSES,
+        default="buildup",
+        help="buildup: month-by-month new structures and vehicles (default); "
+        "airfield: aircraft-sized objects on hard surfaces",
+    )
+    parser.add_argument(
+        "--sensitivity",
+        choices=SENSITIVITIES,
+        default="auto",
+        help="normal, high (finds weaker and smaller changes, more false alarms), or auto: "
+        "normal, rescanning at high if nothing is found (default)",
+    )
+    parser.add_argument(
+        "--model",
+        default=CLASSIC,
+        help="change detector: 'classic' (default, no training needed) or the path of a "
+        "checkpoint from pixel-patrol-train",
+    )
+    parser.add_argument(
+        "--baseline",
+        help="what to compare with. buildup: previous_month (default), first_month or "
+        "previous_year; airfield: none (default) or previous_year",
+    )
+    parser.add_argument(
+        "--output", type=Path, default=Path("outputs"), help="output directory (default: outputs)"
+    )
+    parser.add_argument(
+        "--credentials",
+        type=Path,
+        help="openEO client-credentials file with 'client id:' and 'client secret:' lines",
+    )
+    parser.add_argument("--open", action="store_true", help="open the report in a browser")
+    parser.add_argument("-v", "--verbose", action="store_true", help="show progress")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser
 
-    conn = Sentinel2Client(_settings(config, credentials).openeo).connection
-    console.print(f"Authenticated as: {conn.describe_account().get('user_id')}")
+
+def request_from_args(args: argparse.Namespace) -> BuildupRequest | AirfieldRequest:
+    """Turn parsed command-line arguments into an analysis request.
+
+    Raises:
+        ValueError: If the arguments do not describe a valid analysis.
+    """
+    aoi = load_aoi(args.geojson)
+    if args.analysis == "buildup":
+        baseline = args.baseline or "previous_month"
+        if baseline not in BASELINES:
+            raise ValueError(f"--baseline for buildup must be one of {', '.join(BASELINES)}")
+        return BuildupRequest(
+            aoi, args.start, args.end, cast(Baseline, baseline), args.sensitivity, args.model
+        )
+
+    baseline = args.baseline or "none"
+    if baseline not in AIRFIELD_BASELINES:
+        raise ValueError(f"--baseline for airfield must be one of {', '.join(AIRFIELD_BASELINES)}")
+    if args.model != CLASSIC:
+        raise ValueError("The airfield analysis has no learned model yet: use --model classic")
+    period = TimeWindow(args.start, args.end)
+    reference = period.previous_year() if baseline == "previous_year" else None
+    return AirfieldRequest(aoi, period, reference, args.sensitivity)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point of ``pixel-patrol``; returns the process exit code."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO if args.verbose else logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    if not args.geojson.is_file():
+        parser.error(f"GeoJSON file not found: {args.geojson}")
+    try:
+        request = request_from_args(args)
+        settings = Settings(OpenEOSettings.from_environment(args.credentials), args.output)
+    except ValueError as error:
+        parser.error(str(error))
+
+    try:
+        result = run(request, settings)
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
+    print(result.summary)
+    print(f"\nReport: {result.report}")
+    if args.open:
+        webbrowser.open(result.report.resolve().as_uri())
+    return 0
 
 
 if __name__ == "__main__":
-    app()
+    raise SystemExit(main())

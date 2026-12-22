@@ -6,20 +6,26 @@ import time
 
 import pytest
 
-from pixel_patrol.config import Settings
+from pixel_patrol.settings import Settings
 
 pytest.importorskip("fastapi")
 
 # ~2 x 2 km square near Vilnius
-SQUARE = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[
-    [25.25, 54.67], [25.28, 54.67], [25.28, 54.69], [25.25, 54.69], [25.25, 54.67]]]}}
+SQUARE = {
+    "type": "Feature",
+    "properties": {},
+    "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+            [[25.25, 54.67], [25.28, 54.67], [25.28, 54.69], [25.25, 54.69], [25.25, 54.67]]
+        ],
+    },
+}
 
 
 @pytest.fixture
 def settings(tmp_path):
-    s = Settings()
-    s.output_dir = tmp_path / "outputs"
-    return s
+    return Settings(output_dir=tmp_path / "outputs")
 
 
 @pytest.fixture

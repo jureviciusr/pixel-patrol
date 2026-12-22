@@ -1,114 +1,242 @@
-"""Compare before/after segmentation results and quantify change."""
+"""Radar change detection between two periods: the plug-in point for models.
+
+A *change detector* turns the Sentinel-1 passes of two periods into a :class:`ChangeMap`:
+per-pixel scores for "more radar return than before" (new objects, structures, material)
+and "less than before" (removed). The analyses decide what is significant: they apply the
+detector's threshold, measure the noise floor of each month with the same detector, and
+group pixels into zones.
+
+Two detectors are available:
+
+* :class:`RadarDifferenceDetector` ("classic"): the difference of median backscatter in dB,
+  with large-scale effects (soil moisture, snow, fields) filtered out. No training needed.
+* :class:`pixel_patrol.ml.contrastive.ContrastiveDetector`: distance between embeddings
+  of a SAR encoder trained with contrastive learning (needs a checkpoint).
+
+To add another detector, implement the :class:`ChangeDetector` protocol and return it from
+:func:`load_detector`.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, Protocol
 
 import numpy as np
+from scipy import ndimage
 
-from pixel_patrol.models.base import ChangeModel, SegmentationResult
+from pixel_patrol.analysis import radar
+from pixel_patrol.data.stack import ImageStack
 
-DEFAULT_PIXEL_AREA_HA = 0.01  # 10 m x 10 m
-
-
-@dataclass
-class ChangeReport:
-    class_area_before_ha: dict[str, float]
-    class_area_after_ha: dict[str, float]
-    transitions_ha: dict[str, float]          # "vegetation->built_up": 1.2
-    changed_fraction: float
-    valid_fraction: float
-    changed_area_ha: float = 0.0
-    change_score_mean: float | None = None
-    change_regions: list[dict] = field(default_factory=list)
-    new_objects: list[dict] = field(default_factory=list)
+Sensitivity = Literal["normal", "high"]
+CLASSIC = "classic"
 
 
-def compare(model: ChangeModel, before: SegmentationResult, after: SegmentationResult,
-            score_threshold: float | None = None, pixel_area_ha: float = DEFAULT_PIXEL_AREA_HA,
-            to_lonlat: Callable[[float, float], tuple[float, float]] | None = None,
-            min_region_px: int = 10, max_regions: int = 20) -> tuple[ChangeReport, np.ndarray]:
-    thr = model.change_threshold if score_threshold is None else score_threshold
-    classes = before.classes
-    unknown = classes.index("unknown") if "unknown" in classes else -1
-    valid = (before.mask != unknown) & (after.mask != unknown)
-    n_valid = max(int(valid.sum()), 1)
+@dataclass(frozen=True)
+class ChangeMap:
+    """Per-pixel radar change from a "before" to an "after" period, all ``(H, W)``.
 
-    def areas(mask):
-        return {c: float(((mask == i) & valid).sum() * pixel_area_ha)
-                for i, c in enumerate(classes) if c != "unknown"}
+    Attributes:
+        increase: Score for "more radar return than before". Above the detector threshold
+            the pixel counts as changed. Units depend on the detector.
+        decrease: Score for "less radar return than before", same units.
+        vv_db: Change of VV backscatter in dB (after minus before), for reports.
+        vh_db: Change of VH backscatter in dB. VH (cross-polarised) responds strongly to
+            complex objects such as vehicles, tents and stacked material.
+    """
 
-    score = model.change_map(before, after)
-    if score is not None:
-        # Strong embedding/spectral change counts even if the label stays the same
-        # (e.g. new building on a "built_up" airport apron).
-        changed = valid & (score >= thr)
-    else:
-        changed = valid & (before.mask != after.mask)
+    increase: np.ndarray
+    decrease: np.ndarray
+    vv_db: np.ndarray
+    vh_db: np.ndarray
 
-    trans: dict[str, float] = {}
-    moved = changed & (before.mask != after.mask)
-    if moved.any():
-        pairs, counts = np.unique(
-            np.stack([before.mask[moved], after.mask[moved]]), axis=1, return_counts=True)
-        for (a, b), n in zip(pairs.T, counts):
-            trans[f"{classes[a]}->{classes[b]}"] = float(n * pixel_area_ha)
-    trans = dict(sorted(trans.items(), key=lambda kv: -kv[1]))
+    def restricted_to(self, region: np.ndarray) -> ChangeMap:
+        """The same map with every score set to zero outside ``region``."""
+        return ChangeMap(*(np.where(region, layer, 0.0) for layer in self._layers()))
 
-    regions = _regions(changed, before, after, score, pixel_area_ha, to_lonlat,
-                       min_region_px, max_regions)
+    def increased(self, threshold: float) -> np.ndarray:
+        """Pixels whose increase score is above ``threshold``."""
+        return self.increase > threshold
 
-    # Objects in "after" that mostly overlap changed pixels = newly appeared.
-    new_objects = []
-    for d in after.detections:
-        r0, c0, r1, c1 = d.bbox
-        if changed[r0:r1, c0:c1].mean() > 0.5:
-            new_objects.append({"label": d.label, "bbox_px": d.bbox,
-                                "area_ha": d.area_px * pixel_area_ha})
+    def decreased(self, threshold: float) -> np.ndarray:
+        """Pixels whose decrease score is above ``threshold``."""
+        return self.decrease > threshold
 
-    report = ChangeReport(
-        class_area_before_ha=areas(before.mask),
-        class_area_after_ha=areas(after.mask),
-        transitions_ha=trans,
-        changed_fraction=float(changed.sum() / n_valid),
-        valid_fraction=float(valid.mean()),
-        changed_area_ha=float(changed.sum() * pixel_area_ha),
-        change_score_mean=float(score[valid].mean()) if score is not None and valid.any() else None,
-        change_regions=regions,
-        new_objects=new_objects,
+    def _layers(self) -> tuple[np.ndarray, ...]:
+        return self.increase, self.decrease, self.vv_db, self.vh_db
+
+
+class ChangeDetector(Protocol):
+    """Interface every change detector implements.
+
+    Attributes:
+        name: Short identifier, e.g. ``"classic"``. Used in run directory names.
+        unit: Unit of the change scores, e.g. ``"dB"``, for reports.
+        border_px: Width of the image border where results are unreliable, because the
+            detector looks at this many pixels around each pixel.
+    """
+
+    @property
+    def name(self) -> str:
+        """Short identifier, e.g. ``"classic"``."""
+        ...
+
+    @property
+    def unit(self) -> str:
+        """Unit of the change scores, e.g. ``"dB"``."""
+        ...
+
+    @property
+    def border_px(self) -> int:
+        """Width of the unreliable image border, in pixels."""
+        ...
+
+    def threshold(self, sensitivity: Sensitivity) -> float:
+        """Score above which a pixel counts as changed."""
+        ...
+
+    def compare(self, before: ImageStack, after: ImageStack, valid: np.ndarray) -> ChangeMap:
+        """Change from ``before`` to ``after`` (Sentinel-1 stacks with VV and VH bands).
+
+        Args:
+            before: Passes of the earlier period.
+            after: Passes of the later period, on the same grid.
+            valid: ``(H, W)`` pixels where both periods have data and filters are reliable.
+                Scores outside it must be zero.
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class RadarDifferenceDetector:
+    """Classic detector: difference of median backscatter in dB, track matched.
+
+    For each polarisation (VV, VH):
+
+    1. Per orbit track present in both periods, the per-pixel median of each period is
+       smoothed over ``smooth_px`` pixels (against speckle) and converted to dB. The
+       difference is averaged over the tracks, so the viewing geometry always matches.
+    2. The overall shift (snow, soil moisture) is removed by subtracting the median.
+    3. Patterns larger than ``highpass_px`` pixels (fields, moisture) are removed with a
+       median high-pass filter, leaving compact changes such as vehicles and buildings.
+
+    The increase score is the larger of the VV and VH increases, in dB.
+
+    Attributes:
+        smooth_px: Averaging window against speckle (3 px = 30 m).
+        highpass_px: Patterns larger than this are removed (31 px = about 300 m).
+        normal_threshold_db: Change in dB that counts as significant.
+        high_threshold_db: The same at high sensitivity.
+    """
+
+    smooth_px: int = 3
+    highpass_px: int = 31
+    normal_threshold_db: float = 4.0
+    high_threshold_db: float = 3.0
+    name: str = CLASSIC
+    unit: str = "dB"
+
+    @property
+    def border_px(self) -> int:
+        """Half the high-pass window: closer to the edge the filter sees too little."""
+        return self.highpass_px // 2
+
+    def threshold(self, sensitivity: Sensitivity) -> float:
+        """4 dB at normal sensitivity, 3 dB at high sensitivity."""
+        return self.high_threshold_db if sensitivity == "high" else self.normal_threshold_db
+
+    def compare(self, before: ImageStack, after: ImageStack, valid: np.ndarray) -> ChangeMap:
+        """Track-matched dB difference with large-scale effects removed (see class docs)."""
+        vv_db = self._filtered_difference(before, after, "VV", valid)
+        vh_db = self._filtered_difference(before, after, "VH", valid)
+        return ChangeMap(
+            increase=np.maximum(vv_db, vh_db),
+            decrease=np.maximum(-vv_db, -vh_db),
+            vv_db=vv_db,
+            vh_db=vh_db,
+        )
+
+    def _filtered_difference(
+        self, before: ImageStack, after: ImageStack, band: str, valid: np.ndarray
+    ) -> np.ndarray:
+        difference = track_matched_difference_db(before, after, band, self.smooth_px)
+        difference = np.nan_to_num(difference - np.nanmedian(difference[valid]))
+        difference = difference - ndimage.median_filter(difference, size=self.highpass_px)
+        difference[~valid] = 0.0
+        return difference
+
+
+def track_matched_difference_db(
+    before: ImageStack, after: ImageStack, band: str, smooth_px: int = 3
+) -> np.ndarray:
+    """Mean over shared orbit tracks of (median after - median before), in dB."""
+    tracks_before, tracks_after = radar.split_by_track(before), radar.split_by_track(after)
+    shared = sorted(set(tracks_before) & set(tracks_after))
+    if not shared:
+        return smoothed_median_db(after, band, smooth_px) - smoothed_median_db(
+            before, band, smooth_px
+        )
+    differences = [
+        smoothed_median_db(tracks_after[track], band, smooth_px)
+        - smoothed_median_db(tracks_before[track], band, smooth_px)
+        for track in shared
+    ]
+    return np.mean(differences, axis=0)
+
+
+def smoothed_median_db(s1: ImageStack, band: str, smooth_px: int) -> np.ndarray:
+    """Per-pixel median backscatter over time, averaged over ``smooth_px`` pixels, in dB."""
+    median = np.nan_to_num(s1.median(band))
+    smoothed = ndimage.uniform_filter(median, smooth_px)
+    return radar.to_db(np.maximum(smoothed, 1e-6))
+
+
+def noise_change(detector: ChangeDetector, s1: ImageStack) -> ChangeMap | None:
+    """Change between the two interleaved halves of one period (see ``interleaved_halves``).
+
+    Returns None when the period has too few passes to split.
+    """
+    halves = radar.interleaved_halves(s1)
+    if halves is None:
+        return None
+    first, second = halves
+    valid = radar.footprint([first, second], detector.border_px)
+    return detector.compare(first, second, valid)
+
+
+def noise_floor_ha(
+    noise: ChangeMap, threshold: float, pixel_area_ha: float, region: np.ndarray | None = None
+) -> float:
+    """Largest chance "change" cluster within one period, in hectares.
+
+    Real changes must be larger than this to count. ``region`` limits the search: the
+    largest chance cluster grows with the area searched, so a small AOI should be judged
+    against noise in an area of about its own size.
+    """
+    if region is not None:
+        noise = noise.restricted_to(region)
+    return max(
+        radar.largest_cluster_ha(noise.increased(threshold), pixel_area_ha),
+        radar.largest_cluster_ha(noise.decreased(threshold), pixel_area_ha),
     )
-    return report, changed
 
 
-def _regions(changed, before, after, score, pixel_area_ha, to_lonlat, min_px, max_n) -> list[dict]:
-    """Connected blobs of change, largest first, with dominant before/after class."""
-    try:
-        from scipy import ndimage
-    except ImportError:
-        return []
-    lab, n = ndimage.label(changed, structure=np.ones((3, 3)))
-    if n == 0:
-        return []
-    sizes = np.bincount(lab.ravel())[1:]
-    out = []
-    for i in np.argsort(-sizes)[:max_n]:
-        if sizes[i] < min_px:
-            break
-        sel = lab == i + 1
-        rows, cols = np.nonzero(sel)
-        r, c = rows.mean(), cols.mean()
-        b = np.bincount(before.mask[sel]).argmax()
-        a = np.bincount(after.mask[sel]).argmax()
-        reg = {
-            "area_ha": float(sizes[i] * pixel_area_ha),
-            "centroid_px": [round(float(r), 1), round(float(c), 1)],
-            "bbox_px": [int(rows.min()), int(cols.min()), int(rows.max()) + 1, int(cols.max()) + 1],
-            "from": before.classes[b], "to": after.classes[a],
-            "score": float(score[sel].mean()) if score is not None else None,
-        }
-        if to_lonlat:
-            lon, lat = to_lonlat(r, c)
-            reg["lon"], reg["lat"] = round(lon, 6), round(lat, 6)
-        out.append(reg)
-    return out
+def load_detector(spec: str = CLASSIC) -> ChangeDetector:
+    """Create a detector from its command-line name.
+
+    Args:
+        spec: ``"classic"`` for :class:`RadarDifferenceDetector`, or the path of a
+            checkpoint written by ``pixel-patrol-train`` for the contrastive detector.
+
+    Raises:
+        ValueError: If ``spec`` is neither ``"classic"`` nor an existing file.
+    """
+    if spec == CLASSIC:
+        return RadarDifferenceDetector()
+    path = Path(spec)
+    if not path.is_file():
+        raise ValueError(f"Unknown model {spec!r}: use 'classic' or the path of a checkpoint")
+    from pixel_patrol.ml.contrastive import ContrastiveDetector  # needs the ml extra (torch)
+
+    return ContrastiveDetector.load(path)

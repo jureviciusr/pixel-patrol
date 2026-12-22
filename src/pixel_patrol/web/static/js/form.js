@@ -1,8 +1,6 @@
 // Analysis-type + date form. Produces the structured `params` object the API expects
 // (see pixel_patrol/web/schemas.py). The server does all real validation.
-import {
-  iso, lastCompleteMonths, lastFullYears, lastMonths, sameMonthYears,
-} from "./dates.js";
+import { iso, lastCompleteMonths, lastMonths } from "./dates.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -44,26 +42,14 @@ export function initForm({ meta, today, onChange }) {
 
   setBuildup(lastCompleteMonths(today, 12));
   setRange("pa", lastMonths(today, 3));
-  setRange("an", lastMonths(today, 3));
   $("#pa-ref-year").value = today.getUTCFullYear() - 1;
 
   // ---------------------------------------------------------------- presets
   for (const chip of $$('[data-testid="presets-buildup"] .chip')) {
     chip.addEventListener("click", () => { setBuildup(lastCompleteMonths(today, +chip.dataset.months)); changed(); });
   }
-  for (const [box, prefix] of [["patrol", "pa"], ["analyze", "an"]]) {
-    for (const chip of $$(`[data-testid="presets-${box}"] .chip`)) {
-      chip.addEventListener("click", () => { setRange(prefix, lastMonths(today, +chip.dataset.months)); changed(); });
-    }
-  }
-  for (const chip of $$('[data-testid="presets-compare"] .chip')) {
-    chip.addEventListener("click", () => {
-      const p = chip.dataset.preset === "years-3"
-        ? lastFullYears(today, 3).map((year) => ({ kind: "year", year }))
-        : sameMonthYears(today, 3).map((month) => ({ kind: "month", month }));
-      setPeriods(p);
-      changed();
-    });
+  for (const chip of $$('[data-testid="presets-patrol"] .chip')) {
+    chip.addEventListener("click", () => { setRange("pa", lastMonths(today, +chip.dataset.months)); changed(); });
   }
 
   // ---------------------------------------------------------------- patrol reference
@@ -73,65 +59,6 @@ export function initForm({ meta, today, onChange }) {
   }
   $("#pa-ref-kind").addEventListener("change", showRef);
   showRef();
-
-  // ---------------------------------------------------------------- compare periods
-  const periodsEl = $("#periods");
-
-  function periodRow(p = { kind: "month" }) {
-    const row = document.createElement("div");
-    row.className = "period-row";
-    row.dataset.testid = "period-row";
-    row.innerHTML = `
-      <select data-testid="period-kind" aria-label="Period type">
-        <option value="month">Month</option><option value="year">Year</option><option value="range">Range</option>
-      </select>
-      <div class="inputs"></div>
-      <button type="button" class="icon-btn" data-testid="period-remove" title="Remove period" aria-label="Remove period">✕</button>`;
-    const kind = $("select", row);
-    const inputs = $(".inputs", row);
-    const render = (v = {}) => {
-      const k = kind.value;
-      inputs.innerHTML = k === "month"
-        ? `<input type="month" data-testid="period-month" placeholder="YYYY-MM" value="${v.month || ""}">`
-        : k === "year"
-          ? `<input type="number" data-testid="period-year" min="${meta.min_date.slice(0, 4)}" max="${today.getUTCFullYear()}" value="${v.year || ""}">`
-          : `<input type="date" data-testid="period-start" value="${v.range?.start || ""}" min="${meta.min_date}" max="${iso(today)}">
-             <input type="date" data-testid="period-end" value="${v.range?.end || ""}" min="${meta.min_date}" max="${iso(today)}">`;
-    };
-    kind.value = p.kind;
-    render(p);
-    kind.addEventListener("change", () => { render(); changed(); });
-    $(".icon-btn", row).addEventListener("click", () => { row.remove(); updatePeriodButtons(); changed(); });
-    return row;
-  }
-
-  function updatePeriodButtons() {
-    const rows = $$(".period-row", periodsEl);
-    $("#add-period").disabled = rows.length >= 6;
-    for (const b of $$(".icon-btn", periodsEl)) b.disabled = rows.length <= 2;
-  }
-
-  function setPeriods(list) {
-    periodsEl.replaceChildren(...list.map(periodRow));
-    updatePeriodButtons();
-  }
-
-  function readPeriods() {
-    return $$(".period-row", periodsEl).map((row) => {
-      const kind = $("select", row).value;
-      const q = (t) => $(`[data-testid="${t}"]`, row).value.trim();
-      if (kind === "month") return { kind, month: q("period-month") };
-      if (kind === "year") return { kind, year: q("period-year") === "" ? null : Number(q("period-year")) };
-      return { kind, range: { start: q("period-start"), end: q("period-end") } };
-    });
-  }
-
-  $("#add-period").addEventListener("click", () => {
-    periodsEl.append(periodRow());
-    updatePeriodButtons();
-    changed();
-  });
-  setPeriods(sameMonthYears(today, 3).map((month) => ({ kind: "month", month })));
 
   // ---------------------------------------------------------------- read / write
   function params() {
@@ -145,14 +72,10 @@ export function initForm({ meta, today, onChange }) {
         if (kind === "years_ago") reference.years = num("pa-ref-years");
         if (kind === "year") reference.year = num("pa-ref-year");
         if (kind === "range") reference.range = { start: val("pa-ref-start"), end: val("pa-ref-end") };
-        return { mode, period: { start: val("pa-start"), end: val("pa-end") }, reference,
-          use_s1: $("#pa-s1").checked };
+        return { mode, period: { start: val("pa-start"), end: val("pa-end") }, reference };
       }
-      case "compare":
-        return { mode, periods: readPeriods() };
       default:
-        return { mode, period: { start: val("an-start"), end: val("an-end") },
-          comparison: val("an-comparison"), model: val("an-model") };
+        throw new Error(`Unknown mode ${mode}`);
     }
   }
 
@@ -170,14 +93,7 @@ export function initForm({ meta, today, onChange }) {
       if (r.years != null) $("#pa-ref-years").value = r.years;
       if (r.year != null) $("#pa-ref-year").value = r.year;
       if (r.range) { $("#pa-ref-start").value = r.range.start; $("#pa-ref-end").value = r.range.end; }
-      $("#pa-s1").checked = p.use_s1 !== false;
       showRef();
-    }
-    if (p.mode === "compare") setPeriods(p.periods);
-    if (p.mode === "analyze") {
-      setRange("an", p.period);
-      $("#an-comparison").value = p.comparison;
-      $("#an-model").value = p.model;
     }
     setMode(p.mode);
   }

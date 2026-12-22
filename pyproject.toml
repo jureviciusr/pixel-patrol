@@ -4,54 +4,99 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pixel-patrol"
-version = "0.1.0"
-description = "Sentinel-2 change detection over a GeoJSON AOI using openEO and pluggable segmentation/foundation models"
+version = "0.2.0"
+description = "Find new structures and vehicles in any GeoJSON area with Sentinel-1 radar and Sentinel-2 optical imagery"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "openeo>=0.30",
-    "shapely>=2.0",
-    "numpy>=1.24",
-    "xarray>=2023.1",
+    "matplotlib>=3.7",
     "netCDF4>=1.6",
-    "pydantic>=2.5",
-    "pyyaml>=6.0",
-    "typer>=0.12",
-    "rich>=13.0",
-    "python-dateutil>=2.8",
+    "numpy>=1.24",
+    "openeo>=0.30",
     "pyproj>=3.5",
+    "python-dateutil>=2.8",
     "scipy>=1.10",
+    "shapely>=2.0",
+    "xarray>=2023.1",
 ]
 
 [project.optional-dependencies]
-ml = [
-    "torch>=2.4",          # CPU wheel: pip install torch --index-url https://download.pytorch.org/whl/cpu
-    "huggingface_hub>=0.20",
-    "scikit-learn>=1.3",
-    "scikit-image>=0.22",
-    "matplotlib>=3.7",
-]
-web = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
-dev = ["pytest>=8", "ruff>=0.4", "httpx>=0.27"]
+# Learned change detectors and their training code (pixel_patrol.ml).
+# CPU wheel: pip install torch --index-url https://download.pytorch.org/whl/cpu
+ml = ["torch>=2.2"]
+web = ["fastapi>=0.110", "pydantic>=2.5", "uvicorn[standard]>=0.29"]
+dev = ["httpx>=0.27", "mypy>=1.10", "pre-commit>=3.5", "pytest>=8", "ruff>=0.8", "types-python-dateutil"]
 # Browser end-to-end tests (after install: python -m playwright install chromium)
 e2e = ["pytest-playwright>=0.5"]
 
 [project.scripts]
-pixel-patrol = "pixel_patrol.cli:app"
+pixel-patrol = "pixel_patrol.cli:main"
+pixel-patrol-web = "pixel_patrol.web.server:main"
+pixel-patrol-train = "pixel_patrol.ml.train:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pixel_patrol"]
 
+# ---------------------------------------------------------------- tests
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["e2e: browser end-to-end tests (need the e2e extra + playwright browsers)"]
 # Browser tests are opt-in: pytest -m e2e
 addopts = "-m 'not e2e'"
 
+# ---------------------------------------------------------------- lint (PEP 8 / PEP 257 / PEP 484)
 [tool.ruff]
-line-length = 100
+line-length = 99  # PEP 8 allows up to 99 when a team agrees on it
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle: PEP 8 layout
+    "F",        # pyflakes: unused imports/variables, undefined names
+    "I",        # isort: PEP 8 import order
+    "N",        # pep8-naming: PEP 8 naming conventions
+    "D",        # pydocstyle: PEP 257 docstrings
+    "ANN",      # flake8-annotations: PEP 484 type hints on every function
+    "UP",       # pyupgrade: modern syntax for the target Python
+    "B",        # bugbear: likely bugs and design problems
+    "C4",       # comprehensions
+    "C90",      # mccabe: keep functions small enough to read
+    "SIM",      # simplifications
+    "PTH",      # pathlib instead of os.path
+    "RUF",      # ruff-specific checks
+]
+# Typographic characters used on purpose in report text.
+allowed-confusables = ["–", "×"]
+ignore = [
+    "D105",     # magic methods document themselves
+    "D107",     # __init__ arguments are documented in the class docstring
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
-"src/pixel_patrol/cli.py" = ["B008"]
-"src/pixel_patrol/models/*" = ["RUF012"]
-"src/pixel_patrol/models/_tessera_v2/*" = ["ALL"]
+"tests/**" = ["D1", "ANN"]  # test names say what they test
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# ---------------------------------------------------------------- types (PEP 484)
+[tool.mypy]
+python_version = "3.10"
+files = ["src"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_return_any = false
+
+[[tool.mypy.overrides]]
+module = ["openeo.*", "scipy.*", "shapely.*", "netCDF4.*", "uvicorn.*"]
+ignore_missing_imports = true

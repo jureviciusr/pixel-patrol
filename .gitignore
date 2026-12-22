@@ -12,3 +12,4 @@ outputs/
 .ruff_cache/
 weights/
 test-results/
+.mypy_cache/

@@ -3,7 +3,7 @@ import { api } from "./api.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const ACTIVE = new Set(["queued", "running"]);
-const MODE_LABEL = { buildup: "Build-up", patrol: "Patrol", compare: "Compare", analyze: "Land cover" };
+const MODE_LABEL = { buildup: "Build-up", patrol: "Patrol" };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => (
   { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));

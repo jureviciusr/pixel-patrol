@@ -24,7 +24,7 @@ def test_loads_in_dark_mode(app: Page):
     r, g, b = map(int, re.findall(r"\d+", bg)[:3])
     assert max(r, g, b) < 40, bg
     expect(tid(app, "runner-badge")).to_have_text("fake runner")
-    expect(tid(app, "modes").locator("button")).to_have_count(4)
+    expect(tid(app, "modes").locator("button")).to_have_count(2)
     expect(tid(app, "mode-buildup")).to_have_attribute("aria-checked", "true")
     expect(tid(app, "run")).to_be_disabled()
 
@@ -96,23 +96,6 @@ def test_patrol_reference_modes(app: Page):
     tid(app, "patrol-ref-kind").select_option("none")
     plan_state(app, "ok")
     expect(tid(app, "plan")).to_contain_text("No reference period")
-
-
-def test_compare_periods_add_remove(app: Page):
-    app.evaluate(f"window.pixelPatrol.setAoi({json.dumps(SQUARE)})")
-    tid(app, "mode-compare").click()
-    rows = tid(app, "period-row")
-    expect(rows).to_have_count(3)
-    tid(app, "add-period").click()
-    expect(rows).to_have_count(4)
-    rows.nth(3).get_by_test_id("period-kind").select_option("year")
-    rows.nth(3).get_by_test_id("period-year").fill("2018")
-    plan_state(app, "ok")
-    expect(tid(app, "plan")).to_contain_text("Period 4: 2018-01-01 → 2018-12-31")
-    rows.nth(0).get_by_test_id("period-remove").click()
-    rows.nth(0).get_by_test_id("period-remove").click()
-    expect(rows).to_have_count(2)
-    expect(rows.nth(0).get_by_test_id("period-remove")).to_be_disabled()  # min 2 periods
 
 
 def test_run_job_and_open_report(app: Page):

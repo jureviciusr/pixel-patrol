@@ -109,43 +109,6 @@
             <label class="field">Ref. start<input type="date" id="pa-ref-start" data-testid="patrol-ref-start"></label>
             <label class="field">Ref. end<input type="date" id="pa-ref-end" data-testid="patrol-ref-end"></label>
           </div>
-          <label class="check"><input type="checkbox" id="pa-s1" data-testid="patrol-use-s1" checked> Use Sentinel-1 radar</label>
-        </div>
-
-        <div class="mode-form" data-mode="compare" data-testid="form-compare">
-          <div class="presets" data-testid="presets-compare">
-            <button type="button" class="chip" data-preset="same-month-3y">This month, last 3 years</button>
-            <button type="button" class="chip" data-preset="years-3">Last 3 full years</button>
-          </div>
-          <div id="periods" data-testid="periods"></div>
-          <button type="button" class="btn ghost small" id="add-period" data-testid="add-period">+ Add period</button>
-        </div>
-
-        <div class="mode-form" data-mode="analyze" data-testid="form-analyze">
-          <div class="presets" data-testid="presets-analyze">
-            <button type="button" class="chip" data-months="1">Last month</button>
-            <button type="button" class="chip" data-months="3">Last 3 months</button>
-            <button type="button" class="chip" data-months="12">Last year</button>
-          </div>
-          <div class="grid2">
-            <label class="field">Start<input type="date" id="an-start" data-testid="analyze-start"></label>
-            <label class="field">End<input type="date" id="an-end" data-testid="analyze-end"></label>
-          </div>
-          <div class="grid2">
-            <label class="field">Comparison
-              <select id="an-comparison" data-testid="analyze-comparison">
-                <option value="auto">Auto</option>
-                <option value="split">Start vs end of window</option>
-                <option value="year_over_year">Year over year</option>
-              </select>
-            </label>
-            <label class="field">Model
-              <select id="an-model" data-testid="analyze-model">
-                <option value="baseline">Baseline (indices)</option>
-                <option value="tessera">TESSERA (slow)</option>
-              </select>
-            </label>
-          </div>
         </div>
       </div>
 

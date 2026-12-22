@@ -13,14 +13,18 @@ def test_health_and_meta(client):
     assert client.get("/api/health").json()["status"] == "ok"
     meta = client.get("/api/meta").json()
     assert meta["runner"] == "fake"
-    assert {m["id"] for m in meta["modes"]} == {"buildup", "patrol", "compare", "analyze"}
+    assert {m["id"] for m in meta["modes"]} == {"buildup", "patrol"}
 
 
 def test_index_and_static(client):
     r = client.get("/")
     assert r.status_code == 200 and 'data-testid="map"' in r.text
-    for path in ("/static/app.css", "/static/js/main.js", "/static/vendor/leaflet/leaflet.js",
-                 "/static/vendor/leaflet-draw/leaflet.draw.js"):
+    for path in (
+        "/static/app.css",
+        "/static/js/main.js",
+        "/static/vendor/leaflet/leaflet.js",
+        "/static/vendor/leaflet-draw/leaflet.draw.js",
+    ):
         assert client.get(path).status_code == 200, path
 
 
@@ -28,7 +32,7 @@ def test_plan(client):
     r = client.post("/api/plan", json={"aoi": SQUARE, "name": "test", "params": BUILDUP})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["fn"] == "buildup" and body["aoi"]["name"].startswith("test_")
+    assert body["analysis"] == "buildup" and body["aoi"]["name"].startswith("test_")
     assert 3 < body["aoi"]["area_km2"] < 5
     assert "geometry" not in body
 
@@ -90,38 +94,59 @@ def test_jobs_persist_across_restart(settings, monkeypatch):
         assert c.get(f"/api/jobs/{jid}").json()["status"] == "succeeded"
 
 
-def test_custom_runner_receives_pipeline_call(settings):
+def test_custom_runner_receives_job_spec(settings):
     from fastapi.testclient import TestClient
+
+    from pixel_patrol.web.runners import RunOutcome
 
     calls = []
 
-    def runner(fn, geojson, kwargs, s):
-        calls.append((fn, geojson.name, kwargs))
-        return {"summary": "ok"}
+    def runner(analysis, geojson, options, s):
+        calls.append((analysis, geojson.name, options))
+        return RunOutcome("ok")
 
     with TestClient(create_app(settings, runner=runner)) as c:
-        params = {"mode": "patrol", "period": {"start": "2024-01-01", "end": "2024-03-31"},
-                  "reference": {"kind": "year", "year": 2021}, "use_s1": False}
+        params = {
+            "mode": "patrol",
+            "period": {"start": "2024-01-01", "end": "2024-03-31"},
+            "reference": {"kind": "year", "year": 2021},
+        }
         jid = c.post("/api/jobs", json={"aoi": SQUARE, "name": "x", "params": params}).json()["id"]
         assert wait_for(c, jid)["status"] == "succeeded"
-    assert calls == [("patrol", calls[0][1], {"since": "2024-01-01..2024-03-31", "reference": "2021",
-                                              "use_s1": False})]
+    assert calls == [
+        (
+            "airfield",
+            calls[0][1],
+            {
+                "start": "2024-01-01",
+                "end": "2024-03-31",
+                "reference": ["2021-01-01", "2021-03-31"],
+            },
+        )
+    ]
     assert calls[0][1].startswith("x_") and calls[0][1].endswith(".geojson")
 
 
-def test_analyze_options_reach_settings(settings):
-    from fastapi.testclient import TestClient
+def test_pipeline_runner_builds_requests(monkeypatch, tmp_path, settings):
+    """The real runner turns the stored job spec into a pipeline request."""
+    import json as json_module
 
-    seen = {}
+    from pixel_patrol.pipeline import BuildupRequest, RunResult
+    from pixel_patrol.web import runners
 
-    def runner(fn, geojson, kwargs, s):
-        seen.update(fn=fn, comparison=s.comparison, model=s.model.name)
-        return {"summary": "ok"}
+    seen = []
 
-    with TestClient(create_app(settings, runner=runner)) as c:
-        params = {"mode": "analyze", "period": {"start": "2024-01-01", "end": "2024-06-30"},
-                  "comparison": "year_over_year", "model": "tessera"}
-        jid = c.post("/api/jobs", json={"aoi": SQUARE, "params": params}).json()["id"]
-        assert wait_for(c, jid)["status"] == "succeeded"
-    assert seen == {"fn": "run", "comparison": "year_over_year", "model": "tessera"}
-    assert settings.model.name == "baseline"  # server-wide settings untouched
+    def fake_run(request, s):
+        seen.append(request)
+        return RunResult("done", tmp_path / "report.html", tmp_path)
+
+    monkeypatch.setattr(runners, "run", fake_run)
+    geojson = tmp_path / "a.geojson"
+    geojson.write_text(json_module.dumps(SQUARE))
+    options = {"start": "2021-01", "end": "2021-06", "baseline": "first_month", "scan": "normal"}
+    outcome = runners.pipeline_runner("buildup", geojson, options, settings)
+    assert outcome.summary == "done"
+    request = seen[0]
+    assert isinstance(request, BuildupRequest)
+    assert (str(request.start), str(request.end)) == ("2021-01-01", "2021-06-30")
+    assert (request.baseline, request.scan) == ("first_month", "normal")
