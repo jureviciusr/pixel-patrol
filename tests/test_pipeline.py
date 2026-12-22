@@ -117,7 +117,10 @@ def test_airfield_run_writes_report(geojson, tmp_path):
             ["--start", "2021-01", "--end", "2021-06", "--baseline", "none"],
             "--baseline for buildup",
         ),
-        (["--start", "2021-01", "--end", "2021-06", "--model", "missing.pt"], "not found"),
+        (
+            ["--start", "2021-01", "--end", "2021-06", "--model", "missing.pt"],
+            "no such checkpoint",
+        ),
         (
             [
                 "--start",

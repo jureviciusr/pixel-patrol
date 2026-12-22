@@ -13,12 +13,13 @@ Two detectors are available:
 * :class:`pixel_patrol.ml.contrastive.ContrastiveDetector`: distance between embeddings
   of a SAR encoder trained with contrastive learning (needs a checkpoint).
 
-To add another detector, implement the :class:`ChangeDetector` protocol and return it from
-:func:`load_detector`.
+To add another detector, implement the :class:`ChangeDetector` protocol and register it in
+:data:`DETECTORS` (or, for trained weights, load it in :func:`load_detector`).
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -222,21 +223,30 @@ def noise_floor_ha(
     )
 
 
+# Detectors that need no file, by command-line name. Register new ones here.
+DETECTORS: dict[str, Callable[[], ChangeDetector]] = {CLASSIC: RadarDifferenceDetector}
+
+
+def is_valid_model(spec: str) -> bool:
+    """Whether ``spec`` names a registered detector or an existing checkpoint file."""
+    return spec in DETECTORS or Path(spec).is_file()
+
+
 def load_detector(spec: str = CLASSIC) -> ChangeDetector:
     """Create a detector from its command-line name.
 
     Args:
-        spec: ``"classic"`` for :class:`RadarDifferenceDetector`, or the path of a
+        spec: A name from :data:`DETECTORS` (for example ``"classic"``), or the path of a
             checkpoint written by ``pixel-patrol-train`` for the contrastive detector.
 
     Raises:
-        ValueError: If ``spec`` is neither ``"classic"`` nor an existing file.
+        ValueError: If ``spec`` is neither a registered name nor an existing file.
     """
-    if spec == CLASSIC:
-        return RadarDifferenceDetector()
-    path = Path(spec)
-    if not path.is_file():
-        raise ValueError(f"Unknown model {spec!r}: use 'classic' or the path of a checkpoint")
+    if spec in DETECTORS:
+        return DETECTORS[spec]()
+    if not Path(spec).is_file():
+        known = ", ".join(DETECTORS)
+        raise ValueError(f"Unknown model {spec!r}: use {known} or the path of a checkpoint")
     from pixel_patrol.ml.contrastive import ContrastiveDetector  # needs the ml extra (torch)
 
-    return ContrastiveDetector.load(path)
+    return ContrastiveDetector.load(Path(spec))

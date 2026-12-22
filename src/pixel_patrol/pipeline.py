@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from pixel_patrol.analysis import airfield, buildup
-from pixel_patrol.analysis.change import CLASSIC, Sensitivity, load_detector
+from pixel_patrol.analysis.change import CLASSIC, Sensitivity, is_valid_model, load_detector
 from pixel_patrol.data.aoi import AOI
 from pixel_patrol.data.sentinel import SentinelClient
 from pixel_patrol.data.stack import ImageStack
@@ -81,8 +81,8 @@ class BuildupRequest:
             raise ValueError("Pick at least two months: the first month is the baseline")
         if buildup.data_start(months, self.baseline) < FIRST_DATA_DATE:
             raise ValueError(f"Sentinel data starts in {FIRST_DATA_DATE:%B %Y}")
-        if self.model != CLASSIC and not Path(self.model).is_file():
-            raise ValueError(f"Model checkpoint not found: {self.model}")
+        if not is_valid_model(self.model):
+            raise ValueError(f"Unknown model and no such checkpoint file: {self.model}")
 
     @property
     def months(self) -> list[TimeWindow]:

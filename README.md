@@ -1,162 +1,572 @@
 # pixel-patrol
 
-Find new structures, vehicles and aircraft in any area you draw as GeoJSON, using free
-Copernicus satellite data: **Sentinel-1 radar** (works through clouds, sensitive to metal)
-and **Sentinel-2 optical** imagery (to confirm what the radar sees).
+pixel-patrol finds new structures, vehicles, and aircraft in an area that you describe with a
+GeoJSON polygon. It uses free satellite data from the European Copernicus program:
+
+- **Sentinel-1 radar** sees through clouds and responds strongly to metal objects and
+  buildings. pixel-patrol uses it to detect changes.
+- **Sentinel-2 optical images** show the area like a photo. pixel-patrol uses them to
+  confirm what the radar detects.
+
+You run one command with a GeoJSON file and a date range. pixel-patrol downloads the data,
+analyzes it month by month, and writes an HTML report with maps, charts, and a verdict.
 
 ```bash
-pixel-patrol area.geojson --start 2021-01 --end 2022-02
+pixel-patrol examples/aoi.geojson --start 2024-01 --end 2024-06
 ```
 
-```
-GeoJSON + dates ──► download S1 + S2 via openEO (cached) ──► radar change per month
-                                                               │   (change detector:
-                                                               │    classic or a trained model)
-                                                               ▼
-                          report.html ◄── verdict ◄── zones + noise floor + optical check
-```
+## Contents
 
-## Install
+- [Quickstart](#quickstart)
+- [Common options](#common-options)
+- [Use the web interface](#use-the-web-interface)
+- [How pixel-patrol works](#how-pixel-patrol-works)
+- [Add a model](#add-a-model)
+- [Reference](#reference)
 
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -e .                  # the analysis
-pip install -e ".[ml]"            # + learned change detectors (PyTorch)
-pip install -e ".[web]"           # + the map UI
-pip install -e ".[dev,ml,web]"    # everything, for development
-```
+## Quickstart
 
-The first run prints a login link for a free [Copernicus Data Space](https://dataspace.copernicus.eu)
-account; the token is cached afterwards. For servers and CI, see [Credentials](#credentials).
+This section shows you how to install pixel-patrol, sign in to the data provider, and run
+your first analysis.
 
-## Usage
+### Before you begin
 
-```
-pixel-patrol GEOJSON --start DATE --end DATE [--analysis buildup|airfield]
-             [--sensitivity auto|normal|high] [--model classic|CHECKPOINT]
-             [--baseline ...] [--output DIR] [--credentials FILE] [--open] [-v]
-```
+- Install Python 3.10 or later.
+- Create a free account on the [Copernicus Data Space Ecosystem](https://dataspace.copernicus.eu)
+  (CDSE). pixel-patrol downloads all satellite data from CDSE through the
+  [openEO](https://openeo.org) API.
 
-| Argument | Meaning |
+### Install pixel-patrol
+
+1. Clone the repository and go to its directory:
+
+   ```bash
+   git clone https://github.com/laimis9133/pixel-patrol.git
+   cd pixel-patrol
+   ```
+
+1. Create and activate a virtual environment:
+
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate
+   ```
+
+1. Install the package:
+
+   ```bash
+   pip install -e .
+   ```
+
+   This installs the `pixel-patrol` command.
+
+### Set up openEO credentials
+
+pixel-patrol supports two ways to sign in to openEO. Choose one.
+
+- **Interactive sign-in (recommended for your own computer).** You don't need to prepare
+  anything. The first time you run pixel-patrol, it prints a link. Open the link, sign in
+  with your CDSE account, and the run continues. pixel-patrol caches the token, so later runs
+  sign in without asking.
+
+- **Client credentials (for servers and automation).** Create an OAuth client for your CDSE
+  account, as described in the
+  [CDSE documentation](https://documentation.dataspace.copernicus.eu). Then save the client
+  ID and secret in a text file, for example `~/openeo.cred`:
+
+  ```text
+  client id: CLIENT_ID
+  client secret: CLIENT_SECRET
+  ```
+
+  Replace `CLIENT_ID` and `CLIENT_SECRET` with the values of your OAuth client. Pass the file
+  with `--credentials ~/openeo.cred`, or set environment variables instead. For a template,
+  see [`.env.example`](.env.example).
+
+### Prepare a GeoJSON file
+
+pixel-patrol needs the area of interest (AOI) as a GeoJSON file with longitude and latitude
+coordinates. The file can contain a `Polygon`, a `MultiPolygon`, a `Feature`, or a
+`FeatureCollection`. pixel-patrol merges all polygons in a `FeatureCollection` into one area.
+
+To draw an area, use a tool such as [geojson.io](https://geojson.io), or draw it in the
+pixel-patrol [web interface](#use-the-web-interface). The repository includes an example
+area in [`examples/aoi.geojson`](examples/aoi.geojson).
+
+Keep areas to a few square kilometers for fast results. Larger areas work, but downloads
+take longer.
+
+### Run your first analysis
+
+1. Run pixel-patrol with your GeoJSON file and a date range:
+
+   ```bash
+   pixel-patrol GEOJSON_FILE --start START --end END --open -v
+   ```
+
+   Replace the following:
+
+   - `GEOJSON_FILE`: the path to your GeoJSON file, for example `examples/aoi.geojson`.
+   - `START`: the first month to analyze, in the format `YYYY-MM`, for example `2024-01`.
+   - `END`: the last month to analyze, for example `2024-06`.
+
+   The `--open` flag opens the report in your browser when the run finishes, and `-v` shows
+   progress.
+
+1. If pixel-patrol prints a sign-in link, open it and sign in with your CDSE account.
+
+The first run downloads data, which can take several minutes. pixel-patrol caches every
+download, so later runs over the same area and dates take seconds to a minute.
+
+### View the results
+
+pixel-patrol prints a summary and saves its output in
+`outputs/AOI_NAME/RUN_NAME/`, where `AOI_NAME` is the name of your GeoJSON file:
+
+| File | Contents |
 |---|---|
-| `GEOJSON` | Area of interest: a Polygon, MultiPolygon, Feature or FeatureCollection in lon/lat |
-| `--start`, `--end` | `YYYY-MM-DD` or `YYYY-MM` (a month means its first day for `--start`, its last for `--end`) |
-| `--analysis` | `buildup` (default): month by month, did new structures or vehicles appear? `airfield`: aircraft-sized objects on hard surfaces |
-| `--sensitivity` | `normal`, `high` (weaker and smaller changes, more false alarms), or `auto` (default): normal, then rescan at high if nothing is found |
-| `--model` | Change detector: `classic` (default, no training needed) or a checkpoint from `pixel-patrol-train` |
-| `--baseline` | buildup: `previous_month` (default), `first_month` (cumulative) or `previous_year` (seasonal); airfield: `none` (default) or `previous_year` |
+| `report.html` | A self-contained report with the verdict, charts, maps, and images of each zone. It works offline. |
+| `result.json` | All results in machine-readable form. |
+| `summary.txt` | The verdict and its explanation as plain text. |
+
+Downloads are cached in `outputs/AOI_NAME/raw/`.
+
+## Common options
+
+| Option | Values | Description |
+|---|---|---|
+| `--start`, `--end` | `YYYY-MM` or `YYYY-MM-DD` | Required. The period to analyze. A month means its first day for `--start` and its last day for `--end`. Data is available from July 2015. |
+| `--analysis` | `buildup` (default), `airfield` | `buildup` looks for new structures and vehicles month by month. `airfield` looks for aircraft-sized objects on runways and aprons. |
+| `--sensitivity` | `auto` (default), `normal`, `high` | `high` finds weaker and smaller changes but raises more false alarms. `auto` scans at `normal` sensitivity first and scans again at `high` if it finds nothing. |
+| `--model` | `classic` (default), a checkpoint file | The change detector. `classic` needs no training. To use a trained model, pass the path of its checkpoint. See [Add a model](#add-a-model). |
+| `--baseline` | See the description | What to compare each month with. For `buildup`: `previous_month` (default), `first_month` (cumulative change), or `previous_year` (same month a year earlier, which cancels seasonal effects). For `airfield`: `none` (default) or `previous_year`. |
+| `--output` | A directory | Where to save results and downloads. The default is `outputs`. |
+| `--credentials` | A file | An openEO client-credentials file. |
+| `--open` | | Opens the report in your browser. |
+| `-v` | | Shows progress. |
 
 Examples:
 
 ```bash
-pixel-patrol site.geojson --start 2021-01 --end 2022-02 --open
+# Compare each month with the same month a year earlier
 pixel-patrol site.geojson --start 2021-01 --end 2022-02 --baseline previous_year
-pixel-patrol site.geojson --start 2021-01 --end 2022-02 --model weights/sar_contrastive.pt
-pixel-patrol airbase.geojson --start 2024-09-01 --end 2024-11-30 --analysis airfield --baseline previous_year
+
+# Look for weak changes only, without the automatic rescan
+pixel-patrol site.geojson --start 2021-01 --end 2022-02 --sensitivity high
+
+# Monitor an airfield and compare with the same months a year earlier
+pixel-patrol airbase.geojson --start 2024-09-01 --end 2024-11-30 \
+    --analysis airfield --baseline previous_year
 ```
 
-Outputs go to `outputs/<aoi>/<run>/`: `report.html` (self-contained, opens offline),
-`result.json` (everything, machine-readable) and `summary.txt`. Downloads are cached in
-`outputs/<aoi>/raw/` and reused by later runs, so re-running with other options is fast.
+For all options, run `pixel-patrol --help`.
 
-## How the analysis works
+## Use the web interface
 
-### Build-up (`--analysis buildup`)
+The web interface lets you draw an area on a map, pick dates from presets, and browse past
+reports, so you don't need to write GeoJSON files or remember options.
 
-1. **Download.** Sentinel-1 and Sentinel-2, one request per quarter, for the AOI **plus 300 m**
-   of surroundings (the radar filters need context; only change inside the AOI is reported).
-2. **Radar change per month.** Each month's passes are compared with the baseline by a
-   *change detector* (see [Machine learning](#machine-learning)). The classic detector takes
-   the per-pixel median backscatter (VV, VH) on matching orbit tracks, removes the overall
-   shift (snow, soil moisture) and patterns larger than about 300 m, and flags compact changes
-   above 4 dB (3 dB at high sensitivity).
-3. **Noise floor.** Each month's passes are split into odd and even halves. Nothing real
-   changes between them, so the largest "change" the detector finds there is what speckle and
-   weather alone produce. Only larger clusters count.
-4. **Zones.** Significant areas of all months are merged into numbered zones and followed
-   through time: first seen, strongest, last seen, still there at the end.
-5. **Optical check.** In the clearest Sentinel-2 scene of an active month, the zone's fine
-   texture (rows of vehicles, containers) is compared with a ring around it, and with the same
-   ratio before the zone became active, so snow, season and lighting cancel out.
-6. **Verdict.** A build-up is at least 2 consecutive months that are at least 2.5× the normal
-   month, add at least twice as much as disappeared, and reach at least 2 ha (capped at 10% of
-   the AOI for small areas). Month to month, a single such month also counts if the new area
-   does not disappear again. A result found only by the high-sensitivity rescan is labelled
-   **LOW-CONFIDENCE**.
+1. Install the web dependencies:
 
-### Airfield (`--analysis airfield`)
+   ```bash
+   pip install -e ".[web]"
+   ```
 
-1. **Hard surfaces:** low vegetation (Sentinel-2) and dark radar return (Sentinel-1), limited
-   to the main airfield, with plane-sized holes filled.
-2. **Objects per date:** compact blobs far brighter than that day's apron in radar (metal
-   airframes are strong reflectors), or unlike both the apron and the pixel's usual look in
-   optical images (so runway paint is ignored).
-3. **Parking positions:** detections are grouped into spots with an occupancy (share of
-   dates with an object): `long-term` or `intermittent`.
+1. Start the server:
 
-Limits: at 10 m per pixel this shows where something large and metallic appeared or is
-parked. It cannot count single vehicles or identify aircraft types.
+   ```bash
+   pixel-patrol-web --open
+   ```
 
-## Machine learning
+   The interface opens at `http://127.0.0.1:8000`. To use client credentials, add
+   `--credentials CREDENTIALS_FILE`. If you don't pass the flag, the server uses
+   `~/openeo.cred` when that file exists.
 
-The analyses depend only on a small interface, `ChangeDetector`
-(`src/pixel_patrol/analysis/change.py`): given the radar passes of two periods, return
-per-pixel scores for more and less radar return. Thresholds, noise floor, zones, optical
-check and verdict work the same for any detector.
+1. In the **New analysis** tab, follow the numbered steps:
 
-`src/pixel_patrol/ml/` holds the learned detector and its training code. It is a SAR encoder
-trained with **contrastive learning**: two halves of one month's passes (same place, only
-speckle and weather differ) must map to the same per-pixel embedding. The change score
-between two periods is the embedding distance.
+   1. **Area**: Draw a rectangle or polygon, upload a GeoJSON file, or go to coordinates.
+   1. **Analysis**: Choose **Build-up check** or **Object patrol** (airfields).
+   1. **Dates**: Choose a preset or pick the months.
+   1. **Run**: Review the plan, then click **Run analysis**.
 
-```bash
-pixel-patrol-train --data outputs --output weights/sar_contrastive.pt -v   # uses cached downloads
-pixel-patrol site.geojson --start 2021-01 --end 2022-02 --model weights/sar_contrastive.pt
+1. Follow the job in the **Runs** tab, and open the report when the job finishes. The
+   **Reports** tab lists all reports in the output directory, including those from
+   command-line runs.
+
+Jobs run one at a time, because openEO limits the number of requests for each account.
+
+To work on the interface without downloading data, start the server with `--fake`. The fake
+server creates placeholder reports immediately.
+
+## How pixel-patrol works
+
+This section describes the data flow and how pixel-patrol recognizes changes in the images.
+
+### Data flow
+
+Every run goes through the same steps:
+
+```text
+GeoJSON + dates
+   │
+   ▼
+1. Download         Sentinel-1 and Sentinel-2 for the area plus 300 m around it,
+                    one request per quarter, cached as netCDF files
+   │
+   ▼
+2. Detect change    a change detector compares the radar images of each month with
+                    the baseline and scores every pixel
+   │
+   ▼
+3. Decide           noise floor, zones, optical check, verdict
+   │
+   ▼
+4. Report           report.html, result.json, summary.txt
 ```
 
-Design notes and next steps are in [docs/machine-learning.md](docs/machine-learning.md).
+The code follows the same structure:
 
-## Web UI
+| Step | Code |
+|---|---|
+| Command line and run | `src/pixel_patrol/cli.py`, `src/pixel_patrol/pipeline.py` |
+| Download and cache | `src/pixel_patrol/data/` |
+| Detect change | `src/pixel_patrol/analysis/change.py`, `src/pixel_patrol/ml/` |
+| Decide | `src/pixel_patrol/analysis/buildup.py`, `optical.py`, `verdict.py`, `airfield.py` |
+| Report | `src/pixel_patrol/report/` |
 
-```bash
-pip install -e ".[web]"
-pixel-patrol-web --open          # http://127.0.0.1:8000
-pixel-patrol-web --fake          # no openEO: placeholder reports, for UI work and tests
-```
+### How radar images show change
 
-Draw or upload an area, pick dates, and run the build-up or airfield analysis. Jobs run one at
-a time in the background; the Runs and Reports tabs show logs and reports. See
-`src/pixel_patrol/web/` (FastAPI backend, plain ES modules, vendored Leaflet).
+A radar satellite sends a microwave pulse and measures how much of it comes back, called
+*backscatter*. Smooth surfaces such as water, concrete, and asphalt reflect the pulse away
+from the satellite and look dark. Metal objects and buildings form corners that reflect the
+pulse straight back, so they look very bright. Vehicles, containers, and equipment therefore
+show up clearly, by day or night and through clouds.
 
-## Credentials
+Sentinel-1 measures two *polarizations*: VV and VH. VH responds strongly to complex objects,
+such as rows of vehicles, tents, and stacked material.
 
-- Interactive (default): follow the login link printed on the first run.
-- Non-interactive: `--credentials FILE` with lines `client id: ...` and `client secret: ...`,
-  or the environment variables `OPENEO_CLIENT_ID`, `OPENEO_CLIENT_SECRET`,
-  `OPENEO_CREDENTIALS_FILE` (see `.env.example`).
+Single radar images are grainy. This random noise is called *speckle*. Weather, soil
+moisture, and snow also change the backscatter. To separate real changes from these effects,
+pixel-patrol combines all passes of a month into a median image, and then applies the
+following steps.
 
-## Project layout
+### How the build-up analysis recognizes changes
+
+1. **Download with context.** pixel-patrol downloads the area plus 300 meters around it,
+   because the filters in the next step need surroundings. It only reports changes inside
+   your area.
+
+1. **Score the change of each pixel.** The change detector compares each month with its
+   baseline. The default detector, `classic`, does the following:
+
+   1. It compares passes from the same orbit track only. The satellite views the ground from
+      different angles on different tracks, and metal objects look very different from each
+      angle.
+   1. It computes the difference of the median backscatter in decibels (dB) for VV and VH.
+   1. It removes the overall shift of the image, which comes from snow or soil moisture.
+   1. It removes patterns larger than about 300 meters, such as fields drying out.
+
+   A pixel counts as changed if its backscatter increases or decreases by more than 4 dB
+   (3 dB at high sensitivity).
+
+1. **Measure the noise floor.** pixel-patrol splits the passes of each month into two halves,
+   alternating within each orbit track. Nothing real changes between the halves of one
+   month, so any "change" between them comes from speckle and weather. The largest group of
+   changed pixels between the halves is the month's *noise floor*. A real change must cover
+   a larger area than the noise floor to count.
+
+1. **Form zones.** pixel-patrol merges the significant changes of all months into numbered
+   zones. For each zone, it records when the zone first changed, when the change was
+   strongest, and whether the zone is still active at the end of the period.
+
+1. **Check the optical images.** For each month that a zone is active, pixel-patrol selects
+   the clearest Sentinel-2 image. It measures the fine texture inside the zone, relative to a
+   ring around the zone. Rows of vehicles or containers create a fine, high-contrast
+   texture, while fields, forest, and snow are smooth. If the texture ratio grows compared
+   with the images before the zone became active, the optical images *confirm* the change.
+   Because the zone is always compared with its own surroundings in the same image,
+   differences in season, snow, and light cancel out.
+
+1. **Reach a verdict.** pixel-patrol reports a *build-up* when all of the following are
+   true for at least two consecutive months:
+
+   - The new radar-bright area is at least 2.5 times that of a typical month.
+   - The new area is at least twice the area that disappeared in the same month.
+   - The new area is at least 2 hectares, or 10% of a small area.
+
+   With the `previous_month` baseline, something that arrives and stays only appears as new
+   in one month. In that case, one such month also counts if the new area doesn't
+   disappear later.
+
+1. **Rescan if needed.** With `--sensitivity auto`, if the normal scan finds nothing,
+   pixel-patrol scans again at high sensitivity. With the `previous_month` baseline, it also
+   compares every month with the first month, which reveals slow change. A result that only
+   the rescan finds is marked **LOW-CONFIDENCE** in the report.
+
+### How the airfield analysis recognizes objects
+
+1. **Find the hard surfaces.** Runways, taxiways, and aprons have little vegetation in the
+   optical images and look dark in radar. pixel-patrol keeps the largest such surfaces and
+   fills holes the size of an aircraft.
+1. **Detect objects on each date.** In radar, an object is a compact group of pixels much
+   brighter than the apron on that date. In optical images, an object must differ from the
+   apron *and* from how that pixel usually looks, so runway markings don't count.
+1. **Group detections into parking positions.** pixel-patrol groups detections by location
+   and computes how often each position is occupied. A position occupied on most dates is
+   *long-term*; others are *intermittent*. A position that both radar and optical images
+   detected within a few days is *confirmed*.
+
+### Limitations
+
+- Sentinel pixels are 10 by 10 meters. pixel-patrol shows where something large and metallic
+  appeared. It doesn't count single vehicles or identify aircraft types.
+- Wet snow, thaw, and flooding change the radar backscatter and can cause false alarms,
+  especially in winter.
+- There is no ground truth. Always check the zone images in the report.
+
+## Add a model
+
+pixel-patrol separates *change detection*, which a model can replace, from the *decision*
+steps, which every model shares. This section describes the interface between them, how to
+train and use the included contrastive model, and how to add your own detector.
+
+### The change detector interface
+
+A change detector compares the radar images of two periods and returns a score for every
+pixel. All the steps after it work the same way for every detector, including the noise
+floor. Because pixel-patrol measures the noise floor with the same detector, a detector that
+reacts to speckle raises its own bar for what counts as change.
+
+The interface is the `ChangeDetector` protocol in
+[`src/pixel_patrol/analysis/change.py`](src/pixel_patrol/analysis/change.py). A detector has
+the following members:
+
+| Member | Description |
+|---|---|
+| `name` | A short identifier, for example `"classic"`. pixel-patrol uses it in the run directory name. |
+| `unit` | The unit of the scores, for example `"dB"`. The report shows it. |
+| `border_px` | The width, in pixels, of the image border where results aren't reliable. Use half the size of the area that the detector looks at around each pixel. |
+| `threshold(sensitivity)` | Returns the score above which a pixel counts as changed, for `"normal"` or `"high"` sensitivity. |
+| `compare(before, after, valid)` | Returns a `ChangeMap` for two stacks of Sentinel-1 images. `valid` marks the pixels with data in both periods. Scores outside `valid` must be zero. |
+
+A `ChangeMap` contains four arrays with the shape of the image:
+
+- `increase`: the score for more radar return than before, such as new objects.
+- `decrease`: the score for less radar return than before, such as removed objects.
+- `vv_db` and `vh_db`: the change of backscatter in dB. The report uses these values, and
+  pixel-patrol uses `vh_db` to decide whether a zone is active.
+
+pixel-patrol includes two detectors:
+
+| `--model` | Detector | How it scores change |
+|---|---|---|
+| `classic` | `RadarDifferenceDetector` | The filtered difference of the median backscatter in dB. It needs no training. |
+| A checkpoint file | `ContrastiveDetector` | The distance between the embeddings that a trained neural network computes for each period. |
+
+### Train and use the contrastive model
+
+The included model is a small neural network, the *SAR encoder*, that pixel-patrol trains
+with *contrastive learning* on radar images. You don't need labeled data: pixel-patrol
+trains on the radar data that earlier runs downloaded.
+
+#### Before you begin
+
+- Install the machine learning dependencies:
+
+  ```bash
+  pip install -e ".[ml]"
+  ```
+
+  For a smaller, CPU-only installation of PyTorch, first run
+  `pip install torch --index-url https://download.pytorch.org/whl/cpu`.
+
+- Run pixel-patrol over several areas and periods to collect training data. Each run caches
+  its Sentinel-1 downloads in `outputs/AOI_NAME/raw/`. Varied areas, such as cities,
+  industrial sites, fields, forest, and areas with snow, give a better model.
+
+#### Train the model
+
+1. Run the training command:
+
+   ```bash
+   pixel-patrol-train --data DATA_DIR --output CHECKPOINT_FILE --epochs EPOCHS -v
+   ```
+
+   Replace the following:
+
+   - `DATA_DIR`: the directory to search for cached Sentinel-1 downloads, for example
+     `outputs`.
+   - `CHECKPOINT_FILE`: where to save the trained model, for example
+     `weights/sar_contrastive.pt`.
+   - `EPOCHS`: the number of training rounds, for example `20`.
+
+   The command prints the number of training pairs, the loss of each epoch, and the
+   calibrated thresholds. Loading the data can take a few minutes. On a CPU, an epoch of the
+   default size takes about a minute.
+
+1. Run an analysis with the trained model:
+
+   ```bash
+   pixel-patrol GEOJSON_FILE --start START --end END --model CHECKPOINT_FILE
+   ```
+
+   The run directory name ends with `model-` followed by the checkpoint name, so results of
+   different models don't overwrite each other.
+
+1. Compare the report with a run of the `classic` detector over the same area and dates.
+
+The training command has the following options:
+
+| Option | Default | Description |
+|---|---|---|
+| `--data` | `outputs` | The directory to search for `*_s1_*.nc` files. |
+| `--output` | `weights/sar_contrastive.pt` | The checkpoint file to write. |
+| `--epochs` | `20` | The number of epochs. |
+| `--batch-size` | `16` | The number of image crops in each training step. |
+| `--crops-per-epoch` | `1024` | The number of random crops in each epoch. |
+| `--learning-rate` | `0.001` | The learning rate of the Adam optimizer. |
+| `--device` | `auto` | `cpu`, `cuda`, or `auto`, which uses a GPU when one is available. |
+| `--seed` | `0` | The random seed, for reproducible training. |
+
+#### How the training works
+
+The training code is in
+[`src/pixel_patrol/ml/`](src/pixel_patrol/ml/). It works as follows:
+
+1. **Build pairs of images that show no change.** For every month in the cached data,
+   pixel-patrol splits the radar passes into two halves, alternating within each orbit
+   track, and computes a median image of each half. The two images show the same objects
+   and structures; they differ only in speckle, weather, and moisture. These differences
+   are exactly what a change detector should ignore. (Code: `ml/contrastive/pairs.py`.)
+
+1. **Augment the pairs.** Each training step uses random 64 x 64 pixel crops of the pairs.
+   Both images of a pair get the same crop, rotation, and flip, so the same pixel shows the
+   same place. Each image also gets its own random noise and brightness offset, which the
+   model learns to ignore.
+
+1. **Compute embeddings.** The SAR encoder turns each image into an *embedding* for every
+   pixel: a list of 32 numbers that describes the pixel and about 330 meters around it. The
+   encoder is a fully convolutional network with dilated convolutions.
+   (Code: `ml/contrastive/encoder.py`.)
+
+1. **Apply the contrastive loss.** The training compares embeddings at sampled pixels, 8
+   pixels apart. The loss, called *InfoNCE*, rewards the model when the embedding of a pixel
+   in one image is most similar to the embedding of the same pixel in the other image, and
+   different from the embeddings of all other pixels. The model therefore learns to describe
+   the structure of a place (buildings, vehicles, fields, forest), and to ignore speckle and
+   weather. (Code: `ml/contrastive/loss.py`.)
+
+1. **Calibrate the thresholds.** pixel-patrol keeps 10% of the pairs aside. After training,
+   it measures the distances between their embeddings, which show no change. The `normal`
+   threshold is the distance that only 0.5% of these pixels exceed; the `high` threshold is
+   the distance that 2% exceed.
+
+1. **Save a checkpoint.** The checkpoint file contains the network architecture, the trained
+   weights, the thresholds, and notes about the training run. (Code:
+   `ml/contrastive/checkpoint.py`.)
+
+When you run an analysis with the checkpoint, the `ContrastiveDetector` embeds the median
+image of each period for each orbit track. The change score of a pixel is the *cosine
+distance* between its two embeddings, averaged over the tracks. The `classic` detector,
+running alongside, decides whether the change is an increase or a decrease.
+
+For design decisions and open questions, such as evaluation data and other kinds of training
+pairs, see [docs/machine-learning.md](docs/machine-learning.md).
+
+### Add your own detector
+
+To add a detector that doesn't need a checkpoint file, do the following:
+
+1. Create a class with the members of the `ChangeDetector` protocol. The following example
+   flags changes of VH backscatter only:
+
+   ```python
+   from dataclasses import dataclass
+
+   import numpy as np
+
+   from pixel_patrol.analysis.change import ChangeMap, Sensitivity, track_matched_difference_db
+   from pixel_patrol.data.stack import ImageStack
+
+
+   @dataclass(frozen=True)
+   class VhOnlyDetector:
+       """Flags changes of VH backscatter only."""
+
+       name: str = "vh-only"
+       unit: str = "dB"
+       border_px: int = 0
+
+       def threshold(self, sensitivity: Sensitivity) -> float:
+           return 3.0 if sensitivity == "high" else 4.0
+
+       def compare(self, before: ImageStack, after: ImageStack, valid: np.ndarray) -> ChangeMap:
+           vv_db = np.where(valid, track_matched_difference_db(before, after, "VV"), 0.0)
+           vh_db = np.where(valid, track_matched_difference_db(before, after, "VH"), 0.0)
+           return ChangeMap(
+               increase=np.maximum(vh_db, 0.0),
+               decrease=np.maximum(-vh_db, 0.0),
+               vv_db=vv_db,
+               vh_db=vh_db,
+           )
+   ```
+
+1. Register the class in the `DETECTORS` dictionary in
+   `src/pixel_patrol/analysis/change.py`:
+
+   ```python
+   DETECTORS = {CLASSIC: RadarDifferenceDetector, "vh-only": VhOnlyDetector}
+   ```
+
+1. Run pixel-patrol with the new name:
+
+   ```bash
+   pixel-patrol GEOJSON_FILE --start START --end END --model vh-only
+   ```
+
+1. Add a test with synthetic data. For an example, see `test_readme_detector_example` in
+   `tests/test_change.py`, which tests the code in this section.
+
+To add a detector that loads trained weights, follow the pattern of `ContrastiveDetector` in
+`src/pixel_patrol/ml/contrastive/detector.py`: give it a `load` method that reads the
+checkpoint, and call it from `load_detector` in `analysis/change.py`.
+
+## Reference
+
+### Project layout
 
 | Path | Contents |
 |---|---|
-| `src/pixel_patrol/cli.py` | The `pixel-patrol` command |
-| `src/pixel_patrol/pipeline.py` | One run: requests, downloads, analysis, report |
-| `src/pixel_patrol/settings.py` | openEO connection and credentials |
-| `src/pixel_patrol/data/` | AOI, time windows, Sentinel downloads with cache, `ImageStack` |
-| `src/pixel_patrol/analysis/` | Change detection interface, radar and optical helpers, build-up, verdict, airfield |
-| `src/pixel_patrol/ml/` | Contrastive SAR encoder, training data, loss, checkpoints, `pixel-patrol-train` |
-| `src/pixel_patrol/report/` | Figures, locator map and the HTML reports |
-| `src/pixel_patrol/web/` | Web UI and JSON API (`pixel-patrol-web`) |
-| `tests/` | Unit tests on synthetic data, end-to-end pipeline tests, web and browser tests |
-| `docs/` | Design notes |
+| `src/pixel_patrol/cli.py` | The `pixel-patrol` command. |
+| `src/pixel_patrol/pipeline.py` | One run from download to report. |
+| `src/pixel_patrol/settings.py` | openEO connection and credentials. |
+| `src/pixel_patrol/data/` | The AOI, time windows, downloads with cache, and image stacks. |
+| `src/pixel_patrol/analysis/` | The change detector interface, radar and optical helpers, build-up analysis, verdict, and airfield analysis. |
+| `src/pixel_patrol/ml/` | The contrastive SAR encoder and the `pixel-patrol-train` command. |
+| `src/pixel_patrol/report/` | Figures, the location map, and the HTML reports. |
+| `src/pixel_patrol/web/` | The web interface and its API (`pixel-patrol-web`). |
+| `tests/` | Tests on synthetic data, including complete runs with a simulated download. |
+| `docs/` | Design notes. |
 
-## Development
+### Environment variables
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). In short:
+| Variable | Description |
+|---|---|
+| `OPENEO_CLIENT_ID`, `OPENEO_CLIENT_SECRET` | The ID and secret of an OAuth client, for sign-in without interaction. |
+| `OPENEO_CREDENTIALS_FILE` | A file with the ID and secret, in the same format as `--credentials`. |
+| `OPENEO_BACKEND_URL` | The openEO back end. The default is `openeo.dataspace.copernicus.eu`. |
+| `OPENEO_PROVIDER_ID` | The sign-in provider of the back end, for example `CDSE`. |
+
+### Development
+
+To set up a development environment and check your changes, run the following commands:
 
 ```bash
-pip install -e ".[dev,ml,web]" && pre-commit install
-ruff check src tests && ruff format --check src tests && mypy   # PEP 8, PEP 257, PEP 484
-pytest                                                          # unit, pipeline and API tests
-pytest -m e2e                                                   # browser tests (needs the e2e extra)
+pip install -e ".[dev,ml,web]"
+pre-commit install                                              # checks before every commit
+ruff check src tests && ruff format --check src tests && mypy   # style, docstrings, types
+pytest                                                          # tests
 ```
+
+The code follows PEP 8, PEP 257, and PEP 484, and CI checks every change. For the coding
+conventions, see [CONTRIBUTING.md](CONTRIBUTING.md).

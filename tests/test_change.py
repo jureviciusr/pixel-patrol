@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import date
 
 import numpy as np
@@ -6,11 +7,15 @@ import pytest
 from pixel_patrol.analysis import radar
 from pixel_patrol.analysis.change import (
     ChangeDetector,
+    ChangeMap,
     RadarDifferenceDetector,
+    Sensitivity,
     load_detector,
     noise_change,
     noise_floor_ha,
+    track_matched_difference_db,
 )
+from pixel_patrol.data.stack import ImageStack
 from tests.synthetic import every, radar_stack
 
 DATES = every(4, date(2022, 2, 1), 8)
@@ -56,3 +61,40 @@ def test_thresholds_and_loading():
 def test_classic_detector_satisfies_the_protocol():
     detector: ChangeDetector = RadarDifferenceDetector()
     assert detector.name == "classic" and detector.unit == "dB"
+
+
+# The example from the README section "Add your own detector": keep the two in sync.
+@dataclass(frozen=True)
+class VhOnlyDetector:
+    """Flags changes of VH backscatter only."""
+
+    name: str = "vh-only"
+    unit: str = "dB"
+    border_px: int = 0
+
+    def threshold(self, sensitivity: Sensitivity) -> float:
+        return 3.0 if sensitivity == "high" else 4.0
+
+    def compare(self, before: ImageStack, after: ImageStack, valid: np.ndarray) -> ChangeMap:
+        vv_db = np.where(valid, track_matched_difference_db(before, after, "VV"), 0.0)
+        vh_db = np.where(valid, track_matched_difference_db(before, after, "VH"), 0.0)
+        return ChangeMap(
+            increase=np.maximum(vh_db, 0.0),
+            decrease=np.maximum(-vh_db, 0.0),
+            vv_db=vv_db,
+            vh_db=vh_db,
+        )
+
+
+def test_readme_detector_example(monkeypatch):
+    from pixel_patrol.analysis import buildup, change
+    from pixel_patrol.data.timeline import month_windows
+
+    monkeypatch.setitem(change.DETECTORS, "vh-only", VhOnlyDetector)
+    detector = load_detector("vh-only")
+    assert change.is_valid_model("vh-only")
+    effects = [(lambda day: 9.0 if day >= date(2021, 3, 1) else 0.0, slice(30, 40), slice(30, 40))]
+    s1 = radar_stack(every(3, date(2021, 1, 1), 60), effects=effects)
+    months = month_windows(date(2021, 1, 1), date(2021, 6, 30))
+    result = buildup.analyse(s1, None, months, detector)
+    assert result.detector == "vh-only" and result.month_changes[2].new_ha > 0.5
